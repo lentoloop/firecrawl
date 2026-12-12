@@ -3,9 +3,9 @@ import {
   chromium,
   Browser,
   BrowserContext,
+  type CDPSession,
   Route,
   Request as PlaywrightRequest,
-  type Response as PlaywrightResponse,
   Page,
 } from 'playwright';
 import dotenv from 'dotenv';
@@ -263,6 +263,61 @@ const isValidUrl = (urlString: string): boolean => {
   }
 };
 
+async function trackDocuments(session: CDPSession) {
+  const responses = new Map<
+    string,
+    {
+      frameId: string;
+      requestId: string;
+      status: number;
+      headers: Record<string, string>;
+    }
+  >();
+  session.on(
+    'Network.responseReceived',
+    ({ type, frameId, loaderId, requestId, response }) => {
+      if (type !== 'Document' || !frameId || !loaderId) return;
+      responses.set(loaderId, {
+        frameId,
+        requestId,
+        status: response.status,
+        headers: response.headers,
+      });
+    },
+  );
+  await session.send('Network.enable');
+
+  // Only the committed root frame selects a response. Fragment/history changes
+  // keep its loader ID, even if a 204, download or aborted load intervened.
+  return async () => {
+    const {
+      frameTree: { frame },
+    } = await session.send('Page.getFrameTree');
+    const response = responses.get(frame.loaderId);
+    return !frame.unreachableUrl && response?.frameId === frame.id
+      ? response
+      : undefined;
+  };
+}
+
+async function captureText(
+  page: Page,
+  session: CDPSession,
+  requestId: string,
+  hasActions: boolean,
+) {
+  const { body, base64Encoded } = await session.send('Network.getResponseBody', {
+    requestId,
+  });
+  const raw = base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+  if (!hasActions) return raw;
+
+  // Chromium's HTML viewer normalizes line endings. Preserve the response
+  // verbatim unless actions changed the displayed text.
+  const text = await page.evaluate(() => document.body?.textContent ?? '');
+  return text === raw.replace(/\r\n?/g, '\n') ? raw : text;
+}
+
 const scrapePage = async (
   page: Page,
   url: string,
@@ -277,9 +332,10 @@ const scrapePage = async (
   console.log(
     `Navigating to ${url} with waitUntil: ${waitUntil} and timeout: ${timeout}ms`,
   );
-  let initialResponse;
+  const session = await page.context().newCDPSession(page);
+  const currentDocument = await trackDocuments(session);
   try {
-    initialResponse = await page.goto(url, { waitUntil, timeout });
+    await page.goto(url, { waitUntil, timeout });
   } catch (error) {
     if (securityState.blockedNavigationRequestUrl) {
       throw new InsecureConnectionError(
@@ -288,27 +344,6 @@ const scrapePage = async (
       );
     }
     throw error;
-  }
-
-  let navigationResponse: PlaywrightResponse | undefined;
-  if (actions?.length) {
-    // Only a committed main-frame navigation replaces the captured document.
-    // Ignore subresources, iframes and responses such as 204 that leave it intact.
-    let pending: PlaywrightResponse | undefined;
-    page.on('response', (response) => {
-      if (
-        response.request().isNavigationRequest() &&
-        response.frame() === page.mainFrame()
-      ) {
-        pending = response;
-      }
-    });
-    page.on('framenavigated', (frame) => {
-      if (frame === page.mainFrame() && pending) {
-        navigationResponse = pending;
-        pending = undefined;
-      }
-    });
   }
 
   if (waitAfterLoad > 0) {
@@ -324,40 +359,30 @@ const scrapePage = async (
   }
 
   const actionResults = actions?.length
-    ? await runActions(page, actions, deadline)
+    ? await runActions(page, session, actions, deadline)
     : undefined;
 
-  let headers = null,
-    content = await page.content(),
-    landedUrl = page.url();
-  const response = navigationResponse ?? initialResponse;
-  let ct: string | undefined = undefined;
-  if (response) {
-    headers = await response.allHeaders();
-    ct = Object.entries(headers).find(
-      ([key]) => key.toLowerCase() === 'content-type',
-    )?.[1];
-    if (
-      !actionResults &&
-      ct &&
-      (ct.toLowerCase().includes('application/json') ||
-        ct.toLowerCase().includes('text/plain'))
-    ) {
-      content = (await response.body()).toString('utf8'); // TODO: determine real encoding
-      landedUrl = response.url();
-    }
+  const response = await currentDocument();
+  const contentType = Object.entries(response?.headers ?? {}).find(
+    ([key]) => key.toLowerCase() === 'content-type',
+  )?.[1];
+  const mimeType = contentType?.split(';', 1)[0].trim().toLowerCase();
+  const content =
+    response && (mimeType === 'text/plain' || mimeType === 'application/json')
+      ? await captureText(page, session, response.requestId, !!actionResults)
+      : await page.content();
+  const landedUrl = page.url();
+  if ((await currentDocument()) !== response) {
+    throw new Error('Document changed during capture');
   }
 
   return {
     content,
     actions: actionResults,
-    // Where the returned content came from: page.url() for rendered HTML
-    // (covers HTTP 3xx and client-side redirects), response.url() for raw
-    // JSON/text bodies, which come from the page.goto response.
     url: landedUrl,
-    status: response ? response.status() : null,
-    headers,
-    contentType: ct,
+    status: response?.status ?? null,
+    headers: response?.headers ?? null,
+    contentType,
   };
 };
 

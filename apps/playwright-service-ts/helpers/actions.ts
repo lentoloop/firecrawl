@@ -1,5 +1,6 @@
-import { Script } from 'node:vm';
-import { errors, type Page } from 'playwright';
+import { parse } from 'acorn';
+import { make, simple } from 'acorn-walk';
+import { errors, type CDPSession, type Page } from 'playwright';
 
 // The API validates and defaults these fields with its v2 action schema.
 export type BrowserAction =
@@ -30,40 +31,83 @@ export class BrowserActionError extends Error {}
 
 const selectorTimeout = 5_000;
 
-// Parse without executing. A runtime SyntaxError must never trigger a retry.
-function isScript(script: string): boolean {
+// A return or await in a nested function doesn't affect the enclosing script.
+const topLevel = make({ Function() {} });
+
+function scriptMode(script: string) {
+  let program;
   try {
-    new Script(script);
-    return true;
+    program = parse(script, {
+      ecmaVersion: 'latest',
+      allowAwaitOutsideFunction: true,
+      allowReturnOutsideFunction: true,
+    });
   } catch (error) {
-    if (error instanceof SyntaxError) return false;
+    // Let the browser parse ordinary scripts that use await as an identifier.
+    if (error instanceof SyntaxError) return 'script';
     throw error;
   }
+  let hasReturn = false;
+  let hasAwait = false;
+  simple(program, {
+    ReturnStatement() { hasReturn = true; },
+    AwaitExpression() { hasAwait = true; },
+    ForOfStatement(node) { hasAwait ||= node.await; },
+  }, topLevel);
+  return hasReturn ? 'body' : hasAwait ? 'await' : 'script';
 }
 
-async function executeJavascript(page: Page, script: string): Promise<unknown> {
-  if (isScript(script)) {
+async function executeJavascript(
+  page: Page,
+  session: CDPSession,
+  script: string,
+): Promise<unknown> {
+  // Classify before execution. A runtime SyntaxError must never cause a retry.
+  const mode = scriptMode(script);
+  if (mode === 'script') {
     // Pass the script as data so Playwright doesn't wrap a leading function
     // declaration as an expression and lose the script's completion value.
     return page.evaluate((source) => globalThis.eval(source), script);
   }
 
-  // Top-level await expressions and explicit returns need an async wrapper.
-  return page.evaluate((source) => {
-    const expression = source.trim().replace(/;$/, '');
-    let run;
-    try {
-      run = new Function(`return (async () => (\n${expression}\n))()`);
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      run = new Function(`return (async () => {\n${source}\n})()`);
+  if (mode === 'await') {
+    // Chromium's REPL preserves the completion value of the whole script,
+    // including top-level await, statement lists and trailing comments.
+    let evaluation = await session.send('Runtime.evaluate', {
+      expression: script,
+      replMode: true,
+      awaitPromise: true,
+    });
+    // REPL mode wraps the completion in its own promise. Resolve an object
+    // completion before serializing it in case it is itself a promise.
+    if (!evaluation.exceptionDetails && evaluation.result.objectId) {
+      evaluation = await session.send('Runtime.callFunctionOn', {
+        objectId: evaluation.result.objectId,
+        functionDeclaration: 'function () { return this; }',
+        awaitPromise: true,
+        returnByValue: true,
+      });
     }
-    return run();
-  }, script);
+    const { result, exceptionDetails } = evaluation;
+    if (exceptionDetails || result.type === 'bigint') {
+      throw new Error('JavaScript evaluation failed');
+    }
+    if (result.type === 'number' && result.unserializableValue) {
+      return Number(result.unserializableValue);
+    }
+    return result.value;
+  }
+
+  // An explicit top-level return needs a function body.
+  return page.evaluate(
+    (source) => globalThis.eval(`(async () => {\n${source}\n})()`),
+    script,
+  );
 }
 
 async function runAction(
   page: Page,
+  session: CDPSession,
   action: BrowserAction,
   results: ActionResults,
 ) {
@@ -127,7 +171,7 @@ async function runAction(
       results.scrapes.push({ url: page.url(), html: await page.content() });
       break;
     case 'executeJavascript': {
-      const value = await executeJavascript(page, action.script);
+      const value = await executeJavascript(page, session, action.script);
       // Detect non-JSON results here so they fail as actions, before res.json().
       JSON.stringify(value);
       results.javascriptReturns.push({
@@ -172,6 +216,7 @@ async function runAction(
 
 export async function runActions(
   page: Page,
+  session: CDPSession,
   actions: BrowserAction[],
   deadline: number,
 ) {
@@ -189,7 +234,7 @@ export async function runActions(
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new errors.TimeoutError();
       await Promise.race([
-        runAction(page, action, results),
+        runAction(page, session, action, results),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new errors.TimeoutError()),

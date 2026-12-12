@@ -13,10 +13,23 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
   () => {
     let identity: Identity;
     let url: string;
+    const plainText = "Plain destination & a_b <sample>";
+    const escapedText = "Plain destination &amp; a_b &lt;sample&gt;";
+    const multilineText = "First line\r\nSecond line\r\n";
     const server = http.createServer((req, res) => {
-      if (req.url === "/plain") {
+      if (req.url === "/plain" || req.url === "/multiline") {
         res.setHeader("Content-Type", "text/plain; charset=utf-8");
-        res.end("Plain destination");
+        res.end(req.url === "/plain" ? plainText : multilineText);
+        return;
+      }
+      if (req.url === "/none") {
+        res.writeHead(204).end();
+        return;
+      }
+      if (req.url === "/download") {
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Disposition", "attachment; filename=test.txt");
+        res.end("Download");
         return;
       }
       res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -33,13 +46,16 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
       }
       res.end(`<!doctype html>
         <main>
-          <h1>Action test</h1>
+          <h1 id="top">Welcome</h1>
           <input id="name" autofocus>
           <button id="submit">Submit</button>
           <p id="message">Waiting for input</p>
           <button class="item">One</button><button class="item">Two</button>
           <a href="/gone">Missing page</a>
           <a href="/plain">Plain text</a>
+          <a id="none" href="/none">No content</a>
+          <a id="download" href="/download">Download</a>
+          <a id="hash" href="#top">Back</a>
           <div id="list" style="height:40px;overflow:auto">
             <div style="height:400px">Scrollable content</div>
           </div>
@@ -170,43 +186,53 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
       scrapeTimeout,
     );
 
-    it(
-      "preserves script completion values alongside explicit async returns",
-      async () => {
-        const scripts = [
+    it.each([
+      {
+        name: "preserves script completion values alongside explicit async returns",
+        scripts: [
           "const a=40; a+2",
           "/* return */ const b=40; b+2",
           "const c=[40].map(x=>{return x+2}); c[0]",
           "return await Promise.resolve(42)",
-        ];
-        const result = await scrape(
-          {
-            url,
-            actions: scripts.map(script => ({
-              type: "executeJavascript" as const,
-              script,
-            })),
-          },
-          identity,
-        );
-
-        expect(result.actions?.javascriptReturns).toEqual(
-          scripts.map(() => ({ type: "number", value: 42 })),
-        );
+        ],
       },
-      scrapeTimeout,
-    );
-
-    it(
-      "runs scripts on pages whose CSP forbids eval",
-      async () => {
-        const scripts = [
+      {
+        name: "preserves awaited values with semicolons and trailing comments",
+        scripts: [
+          "await Promise.resolve(42)",
+          "await Promise.resolve(42);",
+          "await Promise.resolve(42); // ok",
+          "await Promise.resolve(42); /* ok */",
+          "return await Promise.resolve(42); // ok",
+        ],
+      },
+      {
+        name: "handles parenthesized await expressions and statement lists",
+        scripts: [
+          "await(Promise.resolve(42)); // ok",
+          "const x = await Promise.resolve(40); x + 2; // ok",
+          "if (true) { await Promise.resolve(42) }",
+        ],
+      },
+      {
+        name: "resolves a promise returned after top-level await",
+        scripts: ["await Promise.resolve(40); Promise.resolve(42)"],
+      },
+      {
+        name: "runs scripts on pages whose CSP forbids eval",
+        path: "/csp",
+        scripts: [
           "const a=40; a+2",
           "return await Promise.resolve(42)",
-        ];
+          "await Promise.resolve(42); // ok",
+        ],
+      },
+    ])(
+      "$name",
+      async ({ scripts, path = "/" }) => {
         const result = await scrape(
           {
-            url: new URL("/csp", url).href,
+            url: new URL(path, url).href,
             actions: scripts.map(script => ({
               type: "executeJavascript" as const,
               script,
@@ -227,19 +253,21 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
         path: "/gone",
         selector: "#gone",
         text: "Missing destination",
+        html: "Missing destination",
         statusCode: 404,
         contentType: "text/html",
       },
       {
         path: "/plain",
         selector: "pre",
-        text: "Plain destination",
+        text: plainText,
+        html: escapedText,
         statusCode: 200,
         contentType: "text/plain",
       },
     ])(
       "reports the captured page's metadata after clicking through to $path",
-      async ({ path, selector, text, statusCode, contentType }) => {
+      async ({ path, selector, text, html, statusCode, contentType }) => {
         const result = await scrape(
           {
             url,
@@ -254,13 +282,96 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
 
         const destination = new URL(path, url).href;
         expect(result.actions?.scrapes).toEqual([
-          { url: destination, html: expect.stringContaining(text) },
+          { url: destination, html: expect.stringContaining(html) },
         ]);
-        expect(result.markdown).toContain(text);
+        if (contentType === "text/plain") {
+          expect(result.markdown).toBe(text);
+        } else {
+          expect(result.markdown).toContain(text);
+        }
         expect(result.metadata).toMatchObject({
           url: destination,
           statusCode,
           contentType: expect.stringContaining(contentType),
+        });
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "returns the same raw plain text with and without a scrape action",
+      async () => {
+        const plainUrl = new URL("/plain", url).href;
+        const baseline = await scrape({ url: plainUrl, waitFor: 100 }, identity);
+        expect(baseline.markdown).toBe(plainText);
+
+        const result = await scrape(
+          { url: plainUrl, actions: [{ type: "scrape" }] },
+          identity,
+        );
+        expect(result.actions?.scrapes).toEqual([
+          { url: plainUrl, html: expect.stringContaining(escapedText) },
+        ]);
+        expect(result.markdown).toBe(plainText);
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "keeps original line endings when actions leave plain text unchanged",
+      async () => {
+        const result = await scrape(
+          { url: new URL("/multiline", url).href, actions: [{ type: "scrape" }] },
+          identity,
+        );
+        expect(result.markdown).toBe(multilineText);
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "uses the final plain text after a DOM edit and keeps the HTML snapshot",
+      async () => {
+        const result = await scrape(
+          {
+            url: new URL("/plain", url).href,
+            actions: [
+              {
+                type: "executeJavascript",
+                script: 'document.querySelector("pre").textContent = "New & improved"',
+              },
+              { type: "scrape" },
+            ],
+          },
+          identity,
+        );
+        expect(result.actions?.scrapes?.[0].html).toContain("New &amp; improved");
+        expect(result.markdown).toBe("New & improved");
+      },
+      scrapeTimeout,
+    );
+
+    it.each(["#none", "#download"])(
+      "retains the original document metadata after %s and a fragment click",
+      async selector => {
+        const result = await scrape(
+          {
+            url,
+            actions: [
+              { type: "click", selector },
+              { type: "wait", milliseconds: 200 },
+              { type: "click", selector: "#hash" },
+              { type: "wait", milliseconds: 200 },
+              { type: "scrape" },
+            ],
+          },
+          identity,
+        );
+        expect(result.markdown).toContain("Welcome");
+        expect(result.metadata).toMatchObject({
+          url: new URL("#top", url).href,
+          statusCode: 200,
+          contentType: expect.stringContaining("text/html"),
         });
       },
       scrapeTimeout,

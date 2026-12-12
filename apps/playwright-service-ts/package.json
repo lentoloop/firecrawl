@@ -16,6 +16,8 @@
     "node": ">=22.13.0"
   },
   "dependencies": {
+    "acorn": "^8.19.2",
+    "acorn-walk": "^8.3.5",
     "dotenv": "^16.4.5",
     "express": "^5.2.1",
     "ipaddr.js": "^2.3.0",
