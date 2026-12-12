@@ -5,6 +5,7 @@ import { z } from "zod";
 import { config } from "../../config";
 import { URL as pageUrl, scrapeOptions } from "../../controllers/v2/types";
 import type { AgentRequest } from "../../controllers/v2/types";
+import { compileAgentSchema } from "../../lib/agent-schema";
 import { CostTracking } from "../../lib/cost-tracking";
 import { getModel } from "../../lib/generic-ai";
 import { jsonValueSchema } from "../../lib/json-types";
@@ -13,6 +14,8 @@ import { search } from "../../search/v2";
 import { service } from "../../service";
 import type { RequestContext } from "../../service/request-context";
 import { finishAgent, readAgent } from "../agent-store";
+import type { AgentOutcome } from "../agent-store";
+import { getRedisConnection } from "../queue-service";
 
 const nextAction = z.object({
   action: z.enum(["search", "read", "finish"]),
@@ -92,6 +95,7 @@ async function research(
         throw new AgentStop("No readable sources found");
       }
       const sources = pages.map(page => page.url);
+      const validate = request.schema && compileAgentSchema(request.schema);
       const { output } = await generateText({
         ...common,
         maxOutputTokens: 4096,
@@ -108,10 +112,7 @@ async function research(
       });
       signal.throwIfAborted();
       const data = jsonValueSchema.parse(output);
-      if (
-        request.schema &&
-        !z.fromJSONSchema(request.schema).safeParse(data).success
-      ) {
+      if (validate && !validate(data)) {
         throw new AgentStop("Agent output did not match the requested schema");
       }
       return {
@@ -202,57 +203,90 @@ export async function processAgent(
   request: AgentRequest,
   ctx: RequestContext,
   logger: Logger,
+  deadline: number,
 ) {
-  const team = ctx.teamId;
-  const job = await readAgent(team, id);
-  if (job?.status !== "processing") {
+  if (Date.now() >= deadline) {
     return;
   }
+  const team = ctx.teamId;
   const stop = new AbortController();
-  const timeout = AbortSignal.timeout(Math.max(0, job.deadline - Date.now()));
-  const signal = AbortSignal.any([stop.signal, timeout]);
-  const budget = { used: 0 };
+  const { signal } = stop;
+  const stopped = new Promise<void>(resolve => {
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+  let timer = setTimeout(() => stop.abort(), deadline - Date.now());
+
+  // Own the connection so expiry can drop outstanding commands without
+  // disconnecting the queue or replaying a late write on reconnect.
+  const redis = getRedisConnection().duplicate({
+    retryStrategy: () => null,
+    commandTimeout: 5000,
+  });
+  const scheduleCheck = () => setTimeout(() => void checkCancellation(), 500);
+  let watch: NodeJS.Timeout | undefined;
   async function checkCancellation() {
-    const current = await readAgent(team, id);
-    if (current?.status !== "processing") {
+    try {
+      const current = await readAgent(team, id, redis);
+      if (current?.status !== "processing") {
+        stop.abort();
+      } else if (watch && !signal.aborted) {
+        watch = scheduleCheck();
+      }
+    } catch {
       stop.abort();
     }
   }
-  const watch = setInterval(() => {
-    void checkCancellation().catch(() => stop.abort());
-  }, 500);
+
   try {
-    const result = await research(
-      request,
-      ctx,
-      logger,
-      signal,
-      job.deadline,
-      budget,
-    );
-    signal.throwIfAborted();
-    await finishAgent(team, id, {
-      status: "completed",
-      ...result,
-      creditsUsed: budget.used,
-    });
-  } catch (error) {
-    const message =
-      timeout.aborted || Date.now() >= job.deadline
-        ? "Agent time limit reached"
-        : error instanceof AgentStop
+    const job = await Promise.race([readAgent(team, id, redis), stopped]);
+    if (!job || job.status !== "processing") {
+      return;
+    }
+    if (job.deadline < deadline) {
+      deadline = job.deadline;
+      clearTimeout(timer);
+      timer = setTimeout(() => stop.abort(), deadline - Date.now());
+    }
+    const budget = { used: 0 };
+    let outcome: AgentOutcome;
+    watch = scheduleCheck();
+    try {
+      const result = await Promise.race([
+        research(request, ctx, logger, signal, deadline, budget),
+        stopped,
+      ]);
+      if (!result) {
+        return;
+      }
+      outcome = { status: "completed", ...result, creditsUsed: budget.used };
+    } catch (error) {
+      const message =
+        error instanceof AgentStop
           ? error.message
           : "Agent could not complete the request";
-    await finishAgent(team, id, {
-      status: "failed",
-      error: message,
-      creditsUsed: budget.used,
-      stopReason:
-        message === "Agent credit limit reached"
-          ? "credit_limit_reached"
-          : undefined,
-    });
+      outcome = {
+        status: "failed",
+        error: message,
+        creditsUsed: budget.used,
+        stopReason:
+          message === "Agent credit limit reached"
+            ? "credit_limit_reached"
+            : undefined,
+      };
+    } finally {
+      clearTimeout(watch);
+      watch = undefined;
+    }
+    // After expiry the status endpoint records a time-limit failure. Never
+    // extend the job to wait for a final write on an unresponsive connection.
+    if (!signal.aborted && Date.now() < deadline) {
+      await Promise.race([
+        finishAgent(team, id, outcome, redis, deadline),
+        stopped,
+      ]);
+    }
   } finally {
-    clearInterval(watch);
+    clearTimeout(timer);
+    redis.disconnect();
   }
 }

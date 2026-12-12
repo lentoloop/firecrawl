@@ -1,6 +1,6 @@
 import type { Response } from "express";
 import { v7 as uuidv7 } from "uuid";
-import { z } from "zod";
+import { compileAgentSchema } from "../../lib/agent-schema";
 import { service } from "../../service";
 import {
   createAgent,
@@ -30,7 +30,7 @@ export async function agentController(
   const request = parsed.data;
   if (request.schema) {
     try {
-      z.fromJSONSchema(request.schema);
+      compileAgentSchema(request.schema);
     } catch {
       return res.status(400).json({
         success: false,
@@ -59,6 +59,7 @@ export async function agentController(
     await addScrapeJob(
       {
         mode: "agent",
+        deadline,
         team_id: team,
         request,
         ctx: req.ctx,

@@ -71,6 +71,7 @@ const scrapeJobDataShapeSchema = z.discriminatedUnion("mode", [
   z.looseObject({
     ...scrapeJobCommonShape,
     mode: z.literal("agent"),
+    deadline: z.number().optional(),
     request: z.looseObject({ prompt: z.string() }),
   }),
   scrapeJobSingleUrlsShapeSchema,

@@ -186,6 +186,12 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
             usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
           }),
         );
+      } else if (url.pathname === "/a-slow") {
+        reads.push(url.pathname);
+        res.once("close", () => {
+          interrupted = true;
+        });
+        return;
       } else if (["/a", "/b", "/c"].includes(url.pathname)) {
         reads.push(url.pathname);
         res.setHeader("Content-Type", "text/html");
@@ -265,6 +271,86 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
           data: { result: "Oolong costs 37", sources: [`${fixture}/a`] },
         });
         expect(searches).toBe(0);
+      },
+      scrapeTimeout,
+    );
+
+    it.each([
+      {
+        name: "declared with a default",
+        schema: {
+          ...schema,
+          properties: {
+            ...schema.properties,
+            product: { type: "string", default: "tea" },
+          },
+          required: ["price", "product"],
+        },
+      },
+      {
+        name: "absent from properties",
+        schema: {
+          type: "object",
+          properties: schema.properties,
+          required: ["price", "product"],
+        },
+      },
+    ])(
+      "rejects a missing required field $name",
+      async ({ schema }) => {
+        const { id } = await submit({
+          prompt: "Find the tea price and product",
+          urls: [`${fixture}/a`],
+          schema,
+        });
+        const result = await poll(id);
+        expect(result).toMatchObject({
+          status: "failed",
+          error: expect.stringMatching(/schema/i),
+        });
+        expect(result).not.toHaveProperty("data");
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "accepts effort without reporting a reasoning budget",
+      async () => {
+        const { id } = await submit({
+          prompt: "Find the tea price",
+          urls: [`${fixture}/a`],
+          schema,
+          effort: "high",
+        });
+        const result = await poll(id);
+        expect(result).toMatchObject({
+          status: "completed",
+          data: { price: 37 },
+        });
+        expect(result).not.toHaveProperty("effort");
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "closes the stalled page on cancellation",
+      async () => {
+        const { id } = await submit({
+          prompt: "Find the tea price",
+          urls: [`${fixture}/a-slow`],
+          strictConstrainToURLs: true,
+        });
+        await vi.waitFor(() => expect(reads).toContain("/a-slow"), {
+          timeout: scrapeTimeout / 2,
+        });
+        await cancel(id).expect(200, { success: true });
+        await vi.waitFor(() => expect(interrupted).toBe(true), {
+          timeout: 3000,
+        });
+        expect(await poll(id)).toMatchObject({
+          status: "failed",
+          error: expect.stringMatching(/cancelled/i),
+        });
       },
       scrapeTimeout,
     );

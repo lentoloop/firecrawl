@@ -1920,6 +1920,10 @@ async function processJobWithTracing(
             job.data.request,
             jobContext(job.data),
             logger,
+            // Jobs queued by older API processes only have a relative timeout.
+            job.data.deadline ??
+              job.createdAt.getTime() +
+                (job.data.backlogTimeoutMs ?? config.AGENT_TIMEOUT_MS),
           );
           return null;
         } else if (job.data.mode === "kickoff") {

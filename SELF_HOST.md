@@ -90,6 +90,8 @@ This count does not measure provider charges.
 
 Self-hosted Agent supports single-turn extraction. Spark model names are
 accepted for client compatibility. The configured local provider runs the job.
+Self-hosted Agent accepts `effort` for SDK compatibility but ignores it.
+It sets no reasoning budget and omits `effort` from job status.
 Follow-up turns, chat, webhooks, Alexandria, and zero data retention are
 unsupported. The prompt, schema, and scraped content go to the configured
 model provider.

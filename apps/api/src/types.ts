@@ -43,6 +43,7 @@ export type ScrapeJobData = ScrapeJobCommon &
     | ScrapeJobKickoffSitemapUnique
     | {
         mode: "agent";
+        deadline?: number;
         request: AgentRequest;
         origin: string;
         apiKeyId: number | null;
