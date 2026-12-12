@@ -151,6 +151,21 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
       scrapeTimeout,
     );
 
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "retries a blocked fast-mode auto scrape once in the stealth browser",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: `${baseUrl}/gate?id=${id}`, proxy: "auto", fastMode: true },
+          identity,
+        );
+        expect(doc.markdown).toContain("gate-open");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+        expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
     testIf(STEALTH && UNREACHABLE)(
       "fails a stealth scrape when the stealth proxy is unreachable",
       async () => {

@@ -895,6 +895,9 @@ async function scrapeURLLoopIterInner(
           length: engineResult.html?.trim().length ?? 0,
         },
       );
+      // Stealth runs in the browser, so the retry must not stay in fast mode,
+      // which would rule the browser out.
+      meta.featureFlags.delete("useFastMode");
       throw new AddFeatureError(["stealthProxy"]);
     }
 
@@ -1404,7 +1407,12 @@ function keepStealthCapableEngines<T extends { engine: string }>(
   fallbackList: T[],
 ): T[] {
   const proxy = meta.options.proxy as string;
-  if (proxy !== "stealth" && proxy !== "enhanced") {
+  const explicit = proxy === "stealth" || proxy === "enhanced";
+  // proxy auto retries in stealth after a block. Without the server opt-in
+  // that retry stays basic, as before.
+  const autoRetry =
+    config.PLAYWRIGHT_STEALTH && meta.featureFlags.has("stealthProxy");
+  if (!explicit && !autoRetry) {
     return fallbackList;
   }
   const kept = fallbackList.filter(({ engine }) => {

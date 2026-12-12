@@ -4,7 +4,9 @@ import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 
 // Opt-in only: operators enable stealth with STEALTH_MODE=true and are
 // responsible for following the target sites' terms and robots.txt.
-export const STEALTH_ENABLED =
+// Read on each request so a value from the service's .env file, loaded after
+// this module is imported, still applies.
+export const stealthEnabled = (): boolean =>
   (process.env.STEALTH_MODE || 'False').toUpperCase() === 'TRUE';
 
 export const parseProxyList = (value: string | undefined): string[] =>

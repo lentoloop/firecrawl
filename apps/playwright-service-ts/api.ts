@@ -13,7 +13,7 @@ import { getError } from './helpers/get_error';
 import { Server } from 'proxy-chain';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
 import {
-  STEALTH_ENABLED,
+  stealthEnabled,
   ProxyRotation,
   closeStealthBrowser,
   getStealthBrowser,
@@ -439,7 +439,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid URL' });
   }
 
-  if (stealth && !STEALTH_ENABLED) {
+  if (stealth && !stealthEnabled()) {
     // 200 so the API can read proxyError and report a proxy selection error.
     return res.json({
       content: '',

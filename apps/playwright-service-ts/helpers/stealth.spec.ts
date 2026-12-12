@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ProxyRotation, parseProxyList } from './stealth';
+import { ProxyRotation, parseProxyList, stealthEnabled } from './stealth';
 
 test('parseProxyList trims entries and defaults to http', () => {
   assert.deepEqual(
@@ -20,4 +20,17 @@ test('ProxyRotation cycles through every proxy in order', () => {
 
 test('ProxyRotation returns undefined when empty', () => {
   assert.equal(new ProxyRotation([]).pick(), undefined);
+});
+
+test('stealthEnabled reads STEALTH_MODE set after import, as dotenv does', () => {
+  const previous = process.env.STEALTH_MODE;
+  try {
+    delete process.env.STEALTH_MODE;
+    assert.equal(stealthEnabled(), false);
+    process.env.STEALTH_MODE = 'true';
+    assert.equal(stealthEnabled(), true);
+  } finally {
+    if (previous === undefined) delete process.env.STEALTH_MODE;
+    else process.env.STEALTH_MODE = previous;
+  }
 });
