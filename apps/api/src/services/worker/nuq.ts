@@ -1514,6 +1514,11 @@ class NuQ<JobData = JsonValue, JobReturnValue = JsonValue> {
   // === Prefetch
 
   public async prefetchJobs(_logger: Logger = logger): Promise<number> {
+    // Without a RabbitMQ sender, workers claim rows directly from Postgres.
+    // Taking their locks here would strand the jobs until the lock reaper runs.
+    if (!config.NUQ_RABBITMQ_URL) {
+      return 0;
+    }
     const start = Date.now();
     try {
       const jobs = (

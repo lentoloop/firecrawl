@@ -40,6 +40,7 @@ interface SearchOptions {
   location?: string;
   proxy?: string;
   timeout?: number;
+  signal?: AbortSignal;
 }
 
 function cleanUrl(href: string): string {
@@ -152,7 +153,11 @@ export async function ddgSearch(
 
     let antiBotRetries = 0;
     while (results.length < num_results && nextPageData) {
+      options.signal?.throwIfAborted();
       const abortController = new AbortController();
+      const signal = options.signal
+        ? AbortSignal.any([options.signal, abortController.signal])
+        : abortController.signal;
       const timeoutHandle = setTimeout(() => {
         if (abortController) {
           abortController.abort();
@@ -176,7 +181,7 @@ export async function ddgSearch(
                 "Accept-Encoding": "gzip, deflate, br",
                 "Upgrade-Insecure-Requests": "1",
               },
-              signal: abortController.signal,
+              signal,
             },
           );
         } else {
@@ -193,7 +198,7 @@ export async function ddgSearch(
               "Accept-Encoding": "gzip, deflate, br",
               "Upgrade-Insecure-Requests": "1",
             },
-            signal: abortController.signal,
+            signal,
           });
         }
 
@@ -255,6 +260,7 @@ export async function ddgSearch(
 
     return { web: results.slice(0, num_results) };
   } catch (error: unknown) {
+    options.signal?.throwIfAborted();
     if (error instanceof DDGAntiBotError) {
       if (config.TEST_SUITE_SELF_HOSTED) {
         logger.warn(

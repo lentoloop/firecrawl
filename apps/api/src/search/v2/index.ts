@@ -26,6 +26,7 @@ export async function search({
   proxy = undefined,
   sleep_interval = 0,
   timeout = 5000,
+  abort,
   type = undefined,
   enterprise = undefined,
   includeDomains = undefined,
@@ -48,6 +49,7 @@ export async function search({
   proxy?: string;
   sleep_interval?: number;
   timeout?: number;
+  abort?: AbortSignal;
   type?: SearchResultType | Array<SearchResultType>;
   enterprise?: Array<"default" | "anon" | "zdr">;
   includeDomains?: Array<string>;
@@ -107,6 +109,7 @@ export async function search({
     proxy,
     sleepInterval: sleep_interval,
     timeout,
+    abort,
     type,
     enterprise,
     includeDomains,
@@ -118,6 +121,7 @@ export async function search({
 
   try {
     for (const provider of providers) {
+      abort?.throwIfAborted();
       const result = await searchWithProvider(provider, searchQuery);
       if (result !== null) {
         return result;
@@ -127,6 +131,7 @@ export async function search({
     // Fallback to empty response
     return {};
   } catch (error: unknown) {
+    abort?.throwIfAborted();
     logger.error(`Error in search function`, { error });
     return {};
   }

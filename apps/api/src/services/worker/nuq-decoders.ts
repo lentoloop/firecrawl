@@ -68,6 +68,11 @@ const scrapeJobKickoffSitemapShapeSchema = z.looseObject({
 });
 
 const scrapeJobDataShapeSchema = z.discriminatedUnion("mode", [
+  z.looseObject({
+    ...scrapeJobCommonShape,
+    mode: z.literal("agent"),
+    request: z.looseObject({ prompt: z.string() }),
+  }),
   scrapeJobSingleUrlsShapeSchema,
   scrapeJobKickoffShapeSchema,
   scrapeJobKickoffSitemapShapeSchema,

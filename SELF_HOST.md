@@ -49,6 +49,51 @@ backend. Only the API is published to the host by default, on port `3002`.
 Self-hosting gives you source and infrastructure control. You also own
 security, availability, capacity, upgrades, data retention, and compliance.
 
+## Agent
+
+Set `OPENAI_API_KEY` for OpenAI or `OPENAI_BASE_URL` for a compatible
+endpoint with an optional key. For Ollama, set `OLLAMA_BASE_URL` (including `/api`) and
+`MODEL_NAME` for Ollama. Use the same settings on the API and NuQ workers.
+Ollama takes precedence. Choose a model that supports JSON output.
+Search uses the same SearXNG and DuckDuckGo providers as `/v2/search`.
+Without a configured provider, starting a run returns HTTP 503 with
+`success: false` and `code: "AGENT_NOT_CONFIGURED"`.
+
+```sh
+curl -X POST http://localhost:3002/v2/agent \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Find the project name","urls":["https://example.com"],"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}'
+```
+
+Use the returned `id` to poll `GET /v2/agent/{id}`. A run starts in
+`processing`. A `completed` run returns the requested JSON in `data` and the
+URLs of pages read in `sources` and the SDK's `message` field.
+Without a schema, `data` contains `result` and
+`sources`. Supply `strictConstrainToURLs: true` with `urls` to disable search
+and limit page selection to those URLs. Normal scrape redirects still apply.
+
+Cancel with `DELETE /v2/agent/{id}`. A successful cancellation returns
+`{"success":true}` and subsequent polls report `failed` with a cancellation
+error. Cancelling a finished run returns HTTP 409. Unknown or expired IDs
+return HTTP 404. Redis retains results for 24 hours.
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `AGENT_MAX_STEPS` | 12 | Model decisions to search, read, or finish (1–100) |
+| `AGENT_MAX_PAGES` | 6 | Page attempts, including unsuccessful scrapes (1–50) |
+| `AGENT_TIMEOUT_MS` | 120000 | Total milliseconds, including queue time (1000–3600000) |
+
+Exceeding a limit returns `status: "failed"` with a step, page, or time limit
+error and no `data`. Each decision counts as one local credit. Hitting a
+lower `maxCredits` budget also sets `stopReason: "credit_limit_reached"`.
+This count does not measure provider charges.
+
+Self-hosted Agent supports single-turn extraction. Spark model names are
+accepted for client compatibility. The configured local provider runs the job.
+Follow-up turns, chat, webhooks, Alexandria, and zero data retention are
+unsupported. The prompt, schema, and scraped content go to the configured
+model provider.
+
 ## Before production
 
 - **If the API will leave a trusted network,** add a complete authentication

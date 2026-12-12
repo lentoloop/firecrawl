@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import type {
+  AgentRequest,
   BaseScrapeOptions,
   CrawlerOptions,
   ScrapeOptions,
@@ -40,6 +41,14 @@ export type ScrapeJobData = ScrapeJobCommon &
     | ScrapeJobSingleUrlsUnique
     | ScrapeJobKickoffUnique
     | ScrapeJobKickoffSitemapUnique
+    | {
+        mode: "agent";
+        request: AgentRequest;
+        origin: string;
+        apiKeyId: number | null;
+        crawl_id?: never;
+        internalOptions?: never;
+      }
   );
 
 export type JobCrawlerOptions = Partial<CrawlerOptions> & {

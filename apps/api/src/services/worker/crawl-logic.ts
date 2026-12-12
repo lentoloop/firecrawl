@@ -178,7 +178,7 @@ export async function finishCrawlSuper(job: FinishCrawlJob) {
   // On the FDB backend a completed member's input data is shed for ZDR crawls,
   // so `job.data` can be null here. Prefer the member's job data when present,
   // otherwise recover the crawl-scoped context persisted on the stored crawl.
-  const data = job.data;
+  const data = job.data?.mode === "agent" ? null : job.data;
   const isV1 = data ? !!data.v1 : (sc.v1 ?? true);
   const teamId = data?.team_id ?? sc.team_id;
   const requestId = data?.requestId ?? sc.requestId ?? crawlId;
@@ -358,7 +358,7 @@ export async function finishCrawlSuper(job: FinishCrawlJob) {
  * shed too, which fails the finish job visibly.
  */
 function storedCrawlFromJob(crawlId: string, job: FinishCrawlJob): StoredCrawl {
-  const data = job.data;
+  const data = job.data?.mode === "agent" ? null : job.data;
   recordCrawlStateMissing("finalizer", crawlId, _logger, {
     module: "queue-worker",
     method: "finishCrawl",

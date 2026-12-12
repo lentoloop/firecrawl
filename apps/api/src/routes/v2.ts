@@ -4,6 +4,11 @@ import { ZodError, z } from "zod";
 import { RateLimiterMode } from "../types";
 import expressWs from "express-ws";
 import { searchController } from "../controllers/v2/search";
+import {
+  agentController,
+  agentStatusController,
+  agentCancelController,
+} from "../controllers/v2/agent";
 import { scrapeController } from "../controllers/v2/scrape";
 import {
   parseController,
@@ -119,6 +124,28 @@ const parsePayloadMiddleware = (
 };
 // Add timing middleware to all v2 routes
 v2Router.use(requestTimingMiddleware("v2"));
+
+v2Router.post(
+  "/agent",
+  authMiddleware(RateLimiterMode.Extract),
+  restrictedOptionsCountryCheck,
+  resolveRequestContext("agent"),
+  wrap(agentController),
+);
+
+v2Router.get(
+  "/agent/:jobId",
+  authMiddleware(RateLimiterMode.ExtractStatus),
+  validateJobIdParam,
+  wrap(agentStatusController),
+);
+
+v2Router.delete(
+  "/agent/:jobId",
+  authMiddleware(RateLimiterMode.ExtractStatus),
+  validateJobIdParam,
+  wrap(agentCancelController),
+);
 
 v2Router.post(
   "/search",

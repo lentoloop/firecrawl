@@ -137,6 +137,11 @@ const scrapeJobCommonFields = {
 const scrapeJobDataSchema = z.discriminatedUnion("mode", [
   z.object({
     ...scrapeJobCommonFields,
+    mode: z.literal("agent"),
+    request: jsonObjectSchema,
+  }),
+  z.object({
+    ...scrapeJobCommonFields,
     mode: z.literal("single_urls"),
     url: z.string(),
     scrapeOptions: jsonObjectSchema.nullish(),

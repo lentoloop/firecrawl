@@ -56,6 +56,7 @@ const providerImplementations: Record<
         country: query.country,
         location: query.location,
         safe: query.safe,
+        signal: query.abort,
       };
       if (query.page !== undefined) {
         v2Options.page = query.page;
@@ -78,6 +79,7 @@ const providerImplementations: Record<
         country: query.country,
         proxy: query.proxy,
         timeout: query.timeout,
+        signal: query.abort,
       });
       if (query.legacy) {
         return raw.web && raw.web.length > 0 ? { web: raw.web } : null;

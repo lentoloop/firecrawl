@@ -31,7 +31,9 @@ function once<T>(create: () => T): () => T {
 
 const getOpenAIClient = once(() =>
   createOpenAI({
-    apiKey: config.OPENAI_API_KEY,
+    // A custom server can be keyless. The SDK rejects an omitted key before
+    // contacting it, even though our provider is enabled by a base URL alone.
+    apiKey: config.OPENAI_API_KEY ?? (config.OPENAI_BASE_URL ? "" : undefined),
     baseURL: config.OPENAI_BASE_URL,
   }),
 );
