@@ -69,6 +69,15 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
       const fixture = createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://fixture");
         res.setHeader("Content-Type", "text/html");
+        if (url.pathname === "/lang") {
+          // Serves a different page for the caller's own language.
+          res.end(
+            req.headers["accept-language"] === "de-DE"
+              ? "<h1>german-edition</h1>"
+              : "<h1>default-edition</h1>",
+          );
+          return;
+        }
         if (url.pathname === "/ua") {
           // Serves a different page for the caller's own client identifier.
           res.end(
@@ -147,6 +156,23 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
           identity,
         );
         expect(doc.markdown).toContain("fixture-client-edition");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps an explicit Accept-Language in the stealth browser",
+      async () => {
+        const doc = await scrape(
+          {
+            url: `${baseUrl}/lang`,
+            proxy: "stealth",
+            headers: { "accept-language": "de-DE" },
+          },
+          identity,
+        );
+        expect(doc.markdown).toContain("german-edition");
         expect(doc.metadata.proxyUsed).toBe("stealth");
       },
       scrapeTimeout,

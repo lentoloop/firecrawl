@@ -576,12 +576,22 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       }
     }
 
-    // The stealth plugin replaces the context's user agent on every page, so
-    // a caller's explicit override is applied again on the page itself.
-    if (stealth && userAgentOverride) {
+    // The stealth plugin replaces the user agent and Accept-Language on every
+    // page, so a caller's explicit values are applied again on the page.
+    const acceptLanguageOverride = headers
+      ? Object.entries(headers).find(
+          ([k]) => k.toLowerCase() === 'accept-language',
+        )?.[1]
+      : undefined;
+    if (stealth && (userAgentOverride || acceptLanguageOverride)) {
       const cdp = await requestContext.newCDPSession(page);
       await cdp.send('Network.setUserAgentOverride', {
-        userAgent: userAgentOverride,
+        userAgent:
+          userAgentOverride ??
+          (await page.evaluate(() => navigator.userAgent)),
+        ...(acceptLanguageOverride
+          ? { acceptLanguage: acceptLanguageOverride }
+          : {}),
       });
     }
 
