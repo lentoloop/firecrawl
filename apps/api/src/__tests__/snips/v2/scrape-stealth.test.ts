@@ -69,6 +69,15 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
       const fixture = createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://fixture");
         res.setHeader("Content-Type", "text/html");
+        if (url.pathname === "/ua") {
+          // Serves a different page for the caller's own client identifier.
+          res.end(
+            req.headers["user-agent"] === "FixtureClient/1.0"
+              ? "<h1>fixture-client-edition</h1>"
+              : "<h1>default-edition</h1>",
+          );
+          return;
+        }
         if (url.pathname === "/count") {
           // Counts every visit that reaches the target directly.
           const id = url.searchParams.get("id") ?? "";
@@ -122,6 +131,23 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
         expect(doc.markdown).toContain("verdict-human");
         expect(doc.metadata.proxyUsed).toBe("stealth");
         expect(doc.warning ?? "").not.toMatch(/stealthProxy/);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps an explicit User-Agent in the stealth browser",
+      async () => {
+        const doc = await scrape(
+          {
+            url: `${baseUrl}/ua`,
+            proxy: "stealth",
+            headers: { "User-Agent": "FixtureClient/1.0" },
+          },
+          identity,
+        );
+        expect(doc.markdown).toContain("fixture-client-edition");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
       },
       scrapeTimeout,
     );

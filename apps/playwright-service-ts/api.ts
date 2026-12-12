@@ -576,6 +576,15 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       }
     }
 
+    // The stealth plugin replaces the context's user agent on every page, so
+    // a caller's explicit override is applied again on the page itself.
+    if (stealth && userAgentOverride) {
+      const cdp = await requestContext.newCDPSession(page);
+      await cdp.send('Network.setUserAgentOverride', {
+        userAgent: userAgentOverride,
+      });
+    }
+
     const result = await scrapePage(
       page,
       url,
