@@ -6,6 +6,27 @@ export interface ScrapeLocation {
   languages?: string[];
 }
 
+export function selectProxy(
+  country: string | undefined,
+  countryProxyPorts: ReadonlyMap<string, number>,
+  defaultProxy: string | null,
+): {
+  port?: number;
+  metadata:
+    | { proxySelection: 'none' | 'default' }
+    | { proxySelection: 'country'; proxyCountry: string };
+} {
+  const port = country ? countryProxyPorts.get(country) : undefined;
+  if (country && port !== undefined) {
+    return {
+      port,
+      metadata: { proxySelection: 'country', proxyCountry: country },
+    };
+  }
+  // An omitted port uses the shared listener, with or without an upstream.
+  return { metadata: { proxySelection: defaultProxy ? 'default' : 'none' } };
+}
+
 export function resolveLocation(location?: ScrapeLocation): {
   country?: string;
   options: BrowserContextOptions;

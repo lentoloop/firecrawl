@@ -46,19 +46,10 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
 
   const canScrapeLocal =
     HAS_PLAYWRIGHT && !HAS_PROXY && process.env.ALLOW_LOCAL_WEBHOOKS === "true";
-  const hasCountryProxy = Object.entries(process.env).some(
-    ([name, address]) => /^PROXY_SERVER_[A-Z]{2}$/.test(name) && !!address,
-  );
 
-  describeIf(canScrapeLocal && !hasCountryProxy)("local echo page", () => {
-    const directMarker = "Direct echo probe";
+  describeIf(canScrapeLocal)("local echo page", () => {
     const server = createServer((req, res) => {
       res.setHeader("Content-Type", "text/html");
-      // An HTTP proxy receives an absolute URL. Only mark origin-form requests.
-      if (req.url === "/probe" && !req.headers.via) {
-        res.end(`<main>${directMarker}</main>`);
-        return;
-      }
       res.end(`<!doctype html>
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <main>
@@ -92,24 +83,28 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
       await once(server, "close");
     });
 
-    // Only Playwright may have PROXY_SERVER_<CC>. Probe it directly so an API
-    // fallback to fetch cannot make a proxied route look direct.
-    async function requireDirectEcho({ skip }: TestContext, country: string) {
+    // A forwarding proxy can deliver the same echo as a direct request.
+    // Ask Playwright itself, since it can have a different environment.
+    async function requireDirectEcho({ skip }: TestContext, country?: string) {
       const response = await fetch(config.PLAYWRIGHT_MICROSERVICE_URL!, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: new URL("/probe", url).href,
-          location: { country },
+          url,
+          location: country ? { country } : undefined,
         }),
         signal: AbortSignal.timeout(scrapeTimeout),
       });
-      expect(response.status).toBe(200);
-      const { content } = await response.json();
+      const { proxySelection, proxyCountry } = await response.json();
+      if (proxySelection === "country") {
+        expect(proxyCountry).toBe(country);
+      }
       skip(
-        !content.includes(directMarker),
-        `Playwright did not reach the echo fixture directly for ${country} (possible country proxy)`,
+        proxySelection === "country" || proxySelection === "default",
+        `Local echo requires a direct connection. Playwright selected the ${proxySelection} proxy for ${country ?? "a request without location"}.`,
       );
+      expect(response.status).toBe(200);
+      expect(proxySelection).toBe("none");
     }
 
     it(
@@ -133,6 +128,8 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
         expect(result.rawHtml).toContain('id="position">36,140<');
         expect(result.warning).toMatch(/egress IP.*JP/);
         expect(result.warning).not.toContain("does not support");
+        expect(result).not.toHaveProperty("proxySelection");
+        expect(result).not.toHaveProperty("proxyCountry");
       },
       scrapeTimeout,
     );
@@ -159,7 +156,8 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
 
     it(
       "applies mobile alone and keeps an explicit user agent",
-      async () => {
+      async context => {
+        await requireDirectEcho(context);
         const result = await scrape(
           {
             url,
@@ -202,6 +200,8 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
         );
         expect(result.rawHtml).toContain(`JP proxy: ${url}`);
         expect(result.warning).toBeUndefined();
+        expect(result).not.toHaveProperty("proxySelection");
+        expect(result).not.toHaveProperty("proxyCountry");
       } finally {
         proxy.close();
         await once(proxy, "close");

@@ -12,7 +12,11 @@ import {
 import dotenv from 'dotenv';
 import UserAgent from 'user-agents';
 import { getError } from './helpers/get_error';
-import { resolveLocation, type ScrapeLocation } from './helpers/location';
+import {
+  resolveLocation,
+  selectProxy,
+  type ScrapeLocation,
+} from './helpers/location';
 import { Server } from 'proxy-chain';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
 
@@ -409,12 +413,12 @@ app.post('/scrape', async (req: Request, res: Response) => {
         'Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.',
     });
   }
-  const countryProxyPort = country ? countryProxyPorts.get(country) : undefined;
+  const proxy = selectProxy(country, countryProxyPorts, PROXY_SERVER);
   const warning =
-    country && !countryProxyPort
+    country && proxy.metadata.proxySelection !== 'country'
       ? `Browser location emulated without a country proxy. The egress IP may be outside ${country}.`
       : undefined;
-  if (!countryProxyPort && !PROXY_SERVER) {
+  if (proxy.metadata.proxySelection === 'none') {
     console.warn(
       '⚠️ WARNING: No proxy server provided. Your IP address may be blocked.',
     );
@@ -450,7 +454,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
         ...(userAgentOverride && { userAgent: userAgentOverride }),
         ignoreHTTPSErrors: skip_tls_verification,
       },
-      countryProxyPort,
+      proxy.port,
     );
     requestContext = contextBundle.context;
     securityState = contextBundle.securityState;
@@ -550,6 +554,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
       contentType: result.contentType,
       url: result.url,
       warning,
+      ...proxy.metadata,
       ...(pageError && { pageError }),
     });
   } catch (error) {
@@ -558,12 +563,14 @@ app.post('/scrape', async (req: Request, res: Response) => {
         content: '',
         pageStatusCode: 403,
         pageError: error.message,
+        ...proxy.metadata,
       });
     }
     console.error('Scrape error:', error);
-    res
-      .status(500)
-      .json({ error: 'An error occurred while fetching the page.' });
+    res.status(500).json({
+      error: 'An error occurred while fetching the page.',
+      ...proxy.metadata,
+    });
   } finally {
     if (page) await page.close();
     if (requestContext) await requestContext.close();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { resolveLocation } from './location';
+import { resolveLocation, selectProxy } from './location';
 
 test('country alone supplies a locale and matching coordinates and time zone', () => {
   const { country, options } = resolveLocation({ country: 'jp' });
@@ -31,4 +31,22 @@ test('only explicit location requests use the API default or US aliases', () => 
     assert.equal(resolved.country, 'US');
     assert.equal(resolved.options.locale, 'en-US');
   }
+});
+
+test('proxy selection reports only the upstream class and selected country', () => {
+  const ports = new Map([['JP', 12345]]);
+  const fallback = 'http://user:password@proxy.example:8080';
+
+  assert.deepEqual(selectProxy('DE', ports, null).metadata, {
+    proxySelection: 'none',
+  });
+  assert.deepEqual(selectProxy(undefined, ports, fallback).metadata, {
+    proxySelection: 'default',
+  });
+  const jp = selectProxy('JP', ports, fallback);
+  assert.equal(jp.port, 12345);
+  assert.deepEqual(jp.metadata, {
+    proxySelection: 'country',
+    proxyCountry: 'JP',
+  });
 });
