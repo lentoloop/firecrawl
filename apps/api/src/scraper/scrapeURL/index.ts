@@ -896,8 +896,11 @@ async function scrapeURLLoopIterInner(
         },
       );
       // Stealth runs in the browser, so the retry must not stay in fast mode,
-      // which would rule the browser out.
-      meta.featureFlags.delete("useFastMode");
+      // which would rule the browser out. Without the server opt-in the
+      // retry stays basic and keeps fast mode, as before.
+      if (config.PLAYWRIGHT_STEALTH) {
+        meta.featureFlags.delete("useFastMode");
+      }
       throw new AddFeatureError(["stealthProxy"]);
     }
 

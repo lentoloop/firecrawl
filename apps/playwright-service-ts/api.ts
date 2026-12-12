@@ -623,9 +623,13 @@ app.post('/scrape', async (req: Request, res: Response) => {
       .status(500)
       .json({ error: 'An error occurred while fetching the page.' });
   } finally {
-    if (page) await page.close();
-    if (requestContext) await requestContext.close();
-    pageSemaphore.release();
+    // Closing fails if the browser disconnected; always release the permit.
+    try {
+      if (page) await page.close().catch(() => {});
+      if (requestContext) await requestContext.close().catch(() => {});
+    } finally {
+      pageSemaphore.release();
+    }
   }
 });
 

@@ -86,7 +86,11 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
             res.end("<h1>Access denied</h1>");
             return;
           }
-          res.end("<h1>gate-open</h1>");
+          res.end(
+            url.searchParams.has("render")
+              ? '<h1 id="g">gate-static</h1><script>document.getElementById("g").textContent="gate-rendered"</script>'
+              : "<h1>gate-open</h1>",
+          );
           return;
         }
         res.end(BOT_CHECK);
@@ -161,6 +165,27 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
         );
         expect(doc.markdown).toContain("gate-open");
         expect(doc.metadata.proxyUsed).toBe("stealth");
+        expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(!STEALTH && LOCAL)(
+      "keeps fast mode on a blocked auto retry when stealth is not enabled",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          {
+            url: `${baseUrl}/gate?id=${id}&render=1`,
+            proxy: "auto",
+            fastMode: true,
+          },
+          identity,
+        );
+        // fetch returns the static markup; a browser would run the script.
+        expect(doc.markdown).toContain("gate-static");
+        expect(doc.markdown).not.toContain("gate-rendered");
+        expect(doc.metadata.proxyUsed).toBe("basic");
         expect(gateHits.get(id)).toBe(2);
       },
       scrapeTimeout,
