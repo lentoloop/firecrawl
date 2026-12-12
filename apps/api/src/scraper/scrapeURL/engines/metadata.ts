@@ -108,3 +108,20 @@ export type CoreEngineName = (typeof coreEngineSpecsList)[number]["name"];
 
 export const coreEngineSpecs: ReadonlyArray<CoreEngineSpec<CoreEngineName>> =
   coreEngineSpecsList;
+
+/**
+ * Playwright only fetches through a stealth browser when the server opts in
+ * with PLAYWRIGHT_STEALTH=true, so it only advertises stealthProxy then.
+ * Reads the environment directly to keep this module free of runtime imports.
+ */
+export function coreEngineFeaturesFor(
+  spec: CoreEngineSpec,
+): CoreEngineSpec["features"] {
+  if (
+    spec.name === "playwright" &&
+    process.env.PLAYWRIGHT_STEALTH?.toLowerCase() === "true"
+  ) {
+    return { ...spec.features, stealthProxy: true };
+  }
+  return spec.features;
+}

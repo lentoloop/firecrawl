@@ -131,6 +131,11 @@ const configSchema = z.object({
 
   // External Services
   PLAYWRIGHT_MICROSERVICE_URL: z.string().optional(),
+  // Opt-in: the Playwright service must also run with STEALTH_MODE=true.
+  PLAYWRIGHT_STEALTH: z
+    .string()
+    .optional()
+    .transform(x => x?.toLowerCase() === "true"),
   HTML_TO_MARKDOWN_SERVICE_URL: z.string().optional(),
 
   // PDF Rust Extraction (pdf-inspector)

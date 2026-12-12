@@ -12,6 +12,13 @@ import UserAgent from 'user-agents';
 import { getError } from './helpers/get_error';
 import { Server } from 'proxy-chain';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
+import {
+  STEALTH_ENABLED,
+  ProxyRotation,
+  closeStealthBrowser,
+  getStealthBrowser,
+  parseProxyList,
+} from './helpers/stealth';
 
 dotenv.config();
 
@@ -32,6 +39,8 @@ const ALLOW_LOCAL_WEBHOOKS =
 const PROXY_SERVER = process.env.PROXY_SERVER || null;
 const PROXY_USERNAME = process.env.PROXY_USERNAME || null;
 const PROXY_PASSWORD = process.env.PROXY_PASSWORD || null;
+
+class ProxyConnectionError extends Error {}
 
 class InsecureConnectionError extends Error {
   constructor(
@@ -75,13 +84,13 @@ const buildUpstreamProxyUrl = (): string | undefined => {
   return url.toString();
 };
 
-const startSSRFProxy = async (): Promise<number> => {
+const startSSRFProxy = async (upstreamProxyUrl?: string): Promise<number> => {
   const server = new Server({
     port: 0,
     host: '127.0.0.1',
     prepareRequestFunction: ssrfPrepareRequest({
       allowLocal: ALLOW_LOCAL_WEBHOOKS,
-      upstreamProxyUrl: buildUpstreamProxyUrl(),
+      upstreamProxyUrl,
     }),
   });
   await server.listen();
@@ -89,6 +98,23 @@ const startSSRFProxy = async (): Promise<number> => {
 };
 
 let ssrfProxyPort: number;
+
+// Stealth requests rotate through operator-supplied proxies. Each upstream
+// gets its own local SSRF-guarding proxy, started on first use.
+const stealthProxies = new ProxyRotation(
+  parseProxyList(process.env.STEALTH_PROXY_SERVERS),
+);
+const stealthProxyPorts = new Map<string, Promise<number>>();
+
+const ssrfProxyPortFor = (upstream: string): Promise<number> => {
+  let port = stealthProxyPorts.get(upstream);
+  if (!port) {
+    port = startSSRFProxy(upstream);
+    stealthProxyPorts.set(upstream, port);
+    port.catch(() => stealthProxyPorts.delete(upstream));
+  }
+  return port;
+};
 
 type ContextSecurityState = {
   blockedNavigationRequestUrl: string | null;
@@ -156,33 +182,42 @@ interface UrlModel {
   headers?: { [key: string]: string };
   check_selector?: string;
   skip_tls_verification?: boolean;
+  stealth?: boolean;
 }
 
 let browser: Browser;
 
+const BROWSER_LAUNCH_OPTIONS = {
+  headless: true,
+  args: [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-accelerated-2d-canvas',
+    '--no-first-run',
+    '--no-zygote',
+    '--disable-gpu',
+  ],
+};
+
 const initializeBrowser = async () => {
-  browser = await chromium.launch({
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-accelerated-2d-canvas',
-      '--no-first-run',
-      '--no-zygote',
-      '--disable-gpu',
-    ],
-  });
+  browser = await chromium.launch(BROWSER_LAUNCH_OPTIONS);
 };
 
 const createContext = async (
   skipTlsVerification: boolean = false,
   userAgentOverride?: string,
+  stealth = false,
+  proxyPort = ssrfProxyPort,
 ): Promise<{
   context: BrowserContext;
   securityState: ContextSecurityState;
 }> => {
-  const userAgent = userAgentOverride || new UserAgent().toString();
+  // In stealth mode the plugin keeps the browser's own user agent consistent
+  // with its other properties, so only an explicit override replaces it.
+  const userAgent = stealth
+    ? userAgentOverride
+    : userAgentOverride || new UserAgent().toString();
   const viewport = { width: 1280, height: 800 };
   const securityState: ContextSecurityState = {
     blockedNavigationRequestUrl: null,
@@ -196,10 +231,13 @@ const createContext = async (
   };
 
   contextOptions.proxy = {
-    server: `http://127.0.0.1:${ssrfProxyPort}`,
+    server: `http://127.0.0.1:${proxyPort}`,
   };
 
-  const newContext = await browser.newContext(contextOptions);
+  const contextBrowser = stealth
+    ? await getStealthBrowser(BROWSER_LAUNCH_OPTIONS)
+    : browser;
+  const newContext = await contextBrowser.newContext(contextOptions);
 
   if (BLOCK_MEDIA) {
     await newContext.route(
@@ -245,6 +283,7 @@ const shutdownBrowser = async () => {
   if (browser) {
     await browser.close();
   }
+  await closeStealthBrowser();
 };
 
 const isValidUrl = (urlString: string): boolean => {
@@ -264,6 +303,7 @@ const scrapePage = async (
   timeout: number,
   checkSelector: string | undefined,
   securityState: ContextSecurityState,
+  usesUpstreamProxy: boolean,
 ) => {
   console.log(
     `Navigating to ${url} with waitUntil: ${waitUntil} and timeout: ${timeout}ms`,
@@ -278,7 +318,26 @@ const scrapePage = async (
         'navigation to private/internal resource is not allowed',
       );
     }
+    if (
+      usesUpstreamProxy &&
+      error instanceof Error &&
+      /^page\.goto: net::ERR_(TUNNEL|PROXY)_CONNECTION_FAILED\b/.test(error.message)
+    ) {
+      throw new ProxyConnectionError();
+    }
     throw error;
+  }
+
+  // proxy-chain reports HTTP DNS and connection failures as plain-text
+  // responses. Check its body too so a site's own 5xx page stays intact.
+  if (
+    usesUpstreamProxy &&
+    response &&
+    [593, 594].includes(response.status()) &&
+    response.headers()['content-type'] === 'text/plain; charset=utf-8' &&
+    (await response.text()) === response.statusText()
+  ) {
+    throw new ProxyConnectionError();
   }
 
   if (waitAfterLoad > 0) {
@@ -357,6 +416,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
     headers,
     check_selector,
     skip_tls_verification = false,
+    stealth = false,
   }: UrlModel = req.body;
 
   console.log(`================= Scrape Request =================`);
@@ -374,6 +434,12 @@ app.post('/scrape', async (req: Request, res: Response) => {
 
   if (!isValidUrl(url)) {
     return res.status(400).json({ error: 'Invalid URL' });
+  }
+
+  if (stealth && !STEALTH_ENABLED) {
+    return res.status(400).json({
+      error: 'Stealth mode is not enabled. Set STEALTH_MODE=true.',
+    });
   }
 
   try {
@@ -403,6 +469,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
 
   let requestContext: BrowserContext | null = null;
   let securityState: ContextSecurityState | null = null;
+  let usesUpstreamProxy = !!PROXY_SERVER;
   let page: Page | null = null;
 
   try {
@@ -415,10 +482,16 @@ app.post('/scrape', async (req: Request, res: Response) => {
         )?.[1]
       : undefined;
 
+    const stealthUpstream = stealth ? stealthProxies.pick() : undefined;
     const contextBundle = await createContext(
       skip_tls_verification,
       userAgentOverride,
+      stealth,
+      stealthUpstream
+        ? await ssrfProxyPortFor(stealthUpstream)
+        : ssrfProxyPort,
     );
+    usesUpstreamProxy = stealthUpstream !== undefined || !!PROXY_SERVER;
     requestContext = contextBundle.context;
     securityState = contextBundle.securityState;
     page = await requestContext.newPage();
@@ -501,6 +574,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
       timeout,
       check_selector,
       securityState,
+      usesUpstreamProxy,
     );
     const pageError =
       result.status !== 200 ? getError(result.status) : undefined;
@@ -518,9 +592,18 @@ app.post('/scrape', async (req: Request, res: Response) => {
       pageStatusCode: result.status,
       contentType: result.contentType,
       url: result.url,
+      proxyUsed: stealth ? 'stealth' : 'basic',
       ...(pageError && { pageError }),
     });
   } catch (error) {
+    if (error instanceof ProxyConnectionError) {
+      return res.json({
+        content: '',
+        pageStatusCode: 502,
+        pageError: 'Could not connect through the configured proxy.',
+        proxyError: 'connection_failed',
+      });
+    }
     if (error instanceof InsecureConnectionError) {
       return res.json({
         content: '',
@@ -540,7 +623,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
 });
 
 const start = async () => {
-  ssrfProxyPort = await startSSRFProxy();
+  ssrfProxyPort = await startSSRFProxy(buildUpstreamProxyUrl());
   await initializeBrowser();
   app.listen(port, () => {
     console.log(`Server is running on port ${port}`);

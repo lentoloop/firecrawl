@@ -374,11 +374,19 @@ app.use(
       const strictMessage =
         "Unrecognized key in body -- please review the v2 API documentation for request body changes";
 
-      const customErrorMessage = hasUnrecognizedKeys
-        ? strictMessage
-        : issues.length > 0 && issues[0].code === "custom"
-          ? issues[0].message
-          : "Bad Request";
+      const first = issues[0];
+      let customErrorMessage = "Bad Request";
+      if (hasUnrecognizedKeys) {
+        customErrorMessage = strictMessage;
+      } else if (first?.code === "custom") {
+        customErrorMessage = first.message;
+      } else if (
+        first?.code === "invalid_value" &&
+        first.path.length === 1 &&
+        first.path[0] === "proxy"
+      ) {
+        customErrorMessage = `Unsupported proxy mode. Use ${first.values.join(" or ")}.`;
+      }
 
       res.status(400).json({
         success: false,

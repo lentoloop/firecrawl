@@ -114,6 +114,15 @@ describe("deserializeTransportableError", () => {
       expect(revived.message).toBe("slow | very slow");
       expect(revived.stack).toBe("Error: slow | very slow\n    at worker");
     });
+
+    it("keeps a proxy connection failure distinct from a location error", () => {
+      const message = "Could not connect through the configured proxy.";
+      const revived = deserializeTransportableError(
+        wire("SCRAPE_PROXY_SELECTION_ERROR", { message }),
+      );
+      expect(revived).toBeInstanceOf(ProxySelectionError);
+      expect(revived?.message).toBe(message);
+    });
   });
 
   describe("a code with no class", () => {

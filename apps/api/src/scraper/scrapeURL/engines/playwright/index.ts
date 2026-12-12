@@ -2,12 +2,24 @@ import { z } from "zod";
 import { config } from "../../../../config";
 import type { EngineScrapeResult } from "..";
 import type { Meta } from "../..";
+import { ProxySelectionError } from "../../error";
 import { robustFetch } from "../../lib/fetch";
 import { getInnerJson } from "@mendable/firecrawl-rs";
 
 export async function scrapeURLWithPlaywright(
   meta: Meta,
 ): Promise<EngineScrapeResult> {
+  const explicitStealth =
+    meta.options.proxy === "stealth" || meta.options.proxy === "enhanced";
+  if (explicitStealth && !config.PLAYWRIGHT_STEALTH) {
+    throw new ProxySelectionError(
+      "Stealth proxy mode is not enabled on this server. Set PLAYWRIGHT_STEALTH=true on the API and STEALTH_MODE=true on the Playwright service, or use proxy basic or auto.",
+    );
+  }
+  // An auto retry asks for stealth too; without it the retry stays basic.
+  const stealth =
+    config.PLAYWRIGHT_STEALTH && meta.featureFlags.has("stealthProxy");
+
   const microserviceUrl = config.PLAYWRIGHT_MICROSERVICE_URL;
   if (!microserviceUrl) {
     throw new Error("PLAYWRIGHT_MICROSERVICE_URL is not configured");
@@ -24,6 +36,7 @@ export async function scrapeURLWithPlaywright(
       timeout: meta.abort.scrapeTimeout(),
       headers: meta.options.headers,
       skip_tls_verification: meta.options.skipTlsVerification,
+      stealth,
     },
     method: "POST",
     logger: meta.logger.child("scrapeURLWithPlaywright/robustFetch"),
@@ -31,6 +44,9 @@ export async function scrapeURLWithPlaywright(
       content: z.string(),
       pageStatusCode: z.number(),
       pageError: z.string().optional(),
+      proxyError: z.literal("connection_failed").optional(),
+      // Optional: older playwright-service builds don't send it.
+      proxyUsed: z.enum(["basic", "stealth"]).optional(),
       contentType: z.string().optional(),
       // Optional: older playwright-service builds don't send it.
       url: z.string().optional(),
@@ -38,6 +54,12 @@ export async function scrapeURLWithPlaywright(
     mock: meta.mock,
     abort: meta.abort.asSignal(),
   });
+
+  if (response.proxyError === "connection_failed") {
+    throw new ProxySelectionError(
+      "Could not connect through the configured proxy.",
+    );
+  }
 
   if (response.contentType?.includes("application/json")) {
     response.content = await getInnerJson(response.content);
@@ -53,7 +75,7 @@ export async function scrapeURLWithPlaywright(
     error: response.pageError,
     contentType: response.contentType,
 
-    proxyUsed: "basic",
+    proxyUsed: response.proxyUsed ?? "basic",
   };
 }
 
