@@ -275,6 +275,9 @@ importers:
       husky:
         specifier: ^9.1.7
         version: 9.1.7
+      jpeg-js:
+        specifier: ^0.4.4
+        version: 0.4.4
       knip:
         specifier: ^6.40.0
         version: 6.40.0
@@ -2934,6 +2937,9 @@ packages:
 
   joplin-turndown-plugin-gfm@1.0.12:
     resolution: {integrity: sha512-qL4+1iycQjZ1fs8zk3jSRk7cg3ROBUHk7GKtiLAQLFzLPKErnILUvz5DLszSQvz3s1sTjPbywLDISVUtBY6HaA==}
+
+  jpeg-js@0.4.4:
+    resolution: {integrity: sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==}
 
   js-yaml@4.3.2:
     resolution: {integrity: sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==}
@@ -6110,6 +6116,8 @@ snapshots:
   jiti@2.7.0: {}
 
   joplin-turndown-plugin-gfm@1.0.12: {}
+
+  jpeg-js@0.4.4: {}
 
   js-yaml@4.3.2:
     dependencies:

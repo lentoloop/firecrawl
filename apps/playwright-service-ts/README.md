@@ -45,3 +45,30 @@ curl -X POST http://localhost:3000/scrape \
 ## USING WITH FIRECRAWL
 
 Add `PLAYWRIGHT_MICROSERVICE_URL=http://localhost:3003/scrape` to `/apps/api/.env` to configure the API to use this Playwright microservice for scraping operations.
+
+### Screenshots
+
+Request a screenshot through Firecrawl's `POST /v2/scrape` endpoint.
+
+```json
+{
+  "url": "https://example.com",
+  "formats": [
+    {
+      "type": "screenshot",
+      "fullPage": true,
+      "quality": 85,
+      "viewport": { "width": 1280, "height": 800 }
+    }
+  ]
+}
+```
+
+The API returns a JPEG data URL in `data.screenshot`. The default capture covers
+the 1280 × 800 viewport. Set `fullPage` to capture the entire scrollable page.
+Quality ranges from 1 to 100. Viewport dimensions are positive integers up to
+7680 × 4320.
+
+Direct callers of this service's `POST /scrape` can pass the same options in
+a `screenshot` object. Use `"screenshot": {}` for the defaults. Omit the object
+to skip capture.

@@ -149,6 +149,32 @@ const AD_SERVING_DOMAINS = [
   'amazon-adsystem.com',
 ];
 
+interface ScreenshotOptions {
+  fullPage?: boolean;
+  quality?: number;
+  viewport?: { width: number; height: number };
+}
+
+// Direct service callers don't pass through the API's v2 format schema.
+const validScreenshotOptions = (options: ScreenshotOptions): boolean => {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    return false;
+  }
+  const { fullPage, quality, viewport } = options;
+  return (
+    (fullPage === undefined || typeof fullPage === 'boolean') &&
+    (quality === undefined ||
+      (Number.isFinite(quality) && quality >= 1 && quality <= 100)) &&
+    (viewport === undefined ||
+      (Number.isInteger(viewport?.width) &&
+        viewport.width > 0 &&
+        viewport.width <= 7680 &&
+        Number.isInteger(viewport.height) &&
+        viewport.height > 0 &&
+        viewport.height <= 4320))
+  );
+};
+
 interface UrlModel {
   url: string;
   wait_after_load?: number;
@@ -156,6 +182,7 @@ interface UrlModel {
   headers?: { [key: string]: string };
   check_selector?: string;
   skip_tls_verification?: boolean;
+  screenshot?: ScreenshotOptions;
 }
 
 let browser: Browser;
@@ -178,12 +205,12 @@ const initializeBrowser = async () => {
 const createContext = async (
   skipTlsVerification: boolean = false,
   userAgentOverride?: string,
+  viewport = { width: 1280, height: 800 },
 ): Promise<{
   context: BrowserContext;
   securityState: ContextSecurityState;
 }> => {
   const userAgent = userAgentOverride || new UserAgent().toString();
-  const viewport = { width: 1280, height: 800 };
   const securityState: ContextSecurityState = {
     blockedNavigationRequestUrl: null,
   };
@@ -357,6 +384,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
     headers,
     check_selector,
     skip_tls_verification = false,
+    screenshot,
   }: UrlModel = req.body;
 
   console.log(`================= Scrape Request =================`);
@@ -374,6 +402,10 @@ app.post('/scrape', async (req: Request, res: Response) => {
 
   if (!isValidUrl(url)) {
     return res.status(400).json({ error: 'Invalid URL' });
+  }
+
+  if (screenshot !== undefined && !validScreenshotOptions(screenshot)) {
+    return res.status(400).json({ error: 'Invalid screenshot options' });
   }
 
   try {
@@ -418,6 +450,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
     const contextBundle = await createContext(
       skip_tls_verification,
       userAgentOverride,
+      screenshot?.viewport,
     );
     requestContext = contextBundle.context;
     securityState = contextBundle.securityState;
@@ -505,6 +538,20 @@ app.post('/scrape', async (req: Request, res: Response) => {
     const pageError =
       result.status !== 200 ? getError(result.status) : undefined;
 
+    let screenshotUrl: string | undefined;
+    if (screenshot) {
+      const image = await page.screenshot({
+        type: 'jpeg',
+        fullPage: screenshot.fullPage,
+        // The v2 schema accepts fractional quality, Playwright needs an integer.
+        quality: screenshot.quality === undefined
+          ? undefined
+          : Math.round(screenshot.quality),
+        timeout,
+      });
+      screenshotUrl = `data:image/jpeg;base64,${image.toString('base64')}`;
+    }
+
     if (!pageError) {
       console.log(`✅ Scrape successful!`);
     } else {
@@ -518,6 +565,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
       pageStatusCode: result.status,
       contentType: result.contentType,
       url: result.url,
+      screenshot: screenshotUrl,
       ...(pageError && { pageError }),
     });
   } catch (error) {

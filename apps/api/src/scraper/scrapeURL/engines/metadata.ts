@@ -59,6 +59,8 @@ const coreEngineSpecsList = [
     quality: 20,
     features: {
       waitFor: true,
+      screenshot: true,
+      "screenshot@fullScreen": true,
       skipTlsVerification: true,
     },
     method: "scrapeURLWithPlaywright",
