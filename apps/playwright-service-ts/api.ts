@@ -314,7 +314,13 @@ async function captureText(
 
   // Chromium's HTML viewer normalizes line endings. Preserve the response
   // verbatim unless actions changed the displayed text.
-  const text = await page.evaluate(() => document.body?.textContent ?? '');
+  const text = await page.evaluate(() => {
+    if (!document.body) return '';
+    // textContent drops <br>, which innerText edits insert for newlines.
+    const body = document.body.cloneNode(true) as HTMLElement;
+    body.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    return body.textContent ?? '';
+  });
   return text === raw.replace(/\r\n?/g, '\n') ? raw : text;
 }
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { parse } from 'acorn';
 import { make, simple } from 'acorn-walk';
 import { errors, type CDPSession, type Page } from 'playwright';
@@ -34,7 +35,36 @@ const selectorTimeout = 5_000;
 // A return or await in a nested function doesn't affect the enclosing script.
 const topLevel = make({ Function() {} });
 
+// Whether a script parses as a classic script that binds `await` as a name,
+// such as `const await = 40; await + 2`. Such scripts keep classic semantics.
+function bindsAwaitIdentifier(script: string): boolean {
+  let program;
+  try {
+    program = parse(script, { ecmaVersion: 'latest' });
+  } catch {
+    return false;
+  }
+  let binds = false;
+  const check = (node: { type: string; name?: string } | null | undefined) => {
+    if (node?.type === 'Identifier' && node.name === 'await') binds = true;
+  };
+  const checkFunction = (node: any) => {
+    check(node.id);
+    node.params.forEach(check);
+  };
+  simple(program, {
+    VariableDeclarator(node: any) { check(node.id); },
+    FunctionDeclaration: checkFunction,
+    FunctionExpression: checkFunction,
+    ArrowFunctionExpression: checkFunction,
+    ClassDeclaration(node: any) { check(node.id); },
+    CatchClause(node: any) { check(node.param); },
+  });
+  return binds;
+}
+
 function scriptMode(script: string) {
+  if (bindsAwaitIdentifier(script)) return 'script';
   let program;
   try {
     program = parse(script, {
@@ -79,14 +109,22 @@ async function executeJavascript(
       awaitPromise: true,
     });
     // REPL mode wraps the completion in its own promise. Resolve an object
-    // completion before serializing it in case it is itself a promise.
+    // completion in the page, then read it back through page.evaluate so
+    // objects such as Date and URL serialize exactly like other scripts.
     if (!evaluation.exceptionDetails && evaluation.result.objectId) {
+      const slot = `__firecrawlActionResult${randomUUID().replace(/-/g, '')}`;
       evaluation = await session.send('Runtime.callFunctionOn', {
         objectId: evaluation.result.objectId,
-        functionDeclaration: 'function () { return this; }',
+        functionDeclaration: `async function () { globalThis[${JSON.stringify(slot)}] = await this; }`,
         awaitPromise: true,
-        returnByValue: true,
       });
+      if (!evaluation.exceptionDetails) {
+        return page.evaluate((key) => {
+          const value = (globalThis as any)[key];
+          delete (globalThis as any)[key];
+          return value;
+        }, slot);
+      }
     }
     const { result, exceptionDetails } = evaluation;
     if (exceptionDetails || result.type === 'bigint') {

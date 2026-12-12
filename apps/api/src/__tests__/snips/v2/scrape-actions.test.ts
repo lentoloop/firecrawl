@@ -215,6 +215,13 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
         ],
       },
       {
+        name: "keeps classic semantics for a script that names a variable await",
+        scripts: [
+          "const await=40; await + 2;",
+          "var await = 40; await * 1 + 2",
+        ],
+      },
+      {
         name: "resolves a promise returned after top-level await",
         scripts: ["await Promise.resolve(40); Promise.resolve(42)"],
       },
@@ -302,7 +309,10 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
       "returns the same raw plain text with and without a scrape action",
       async () => {
         const plainUrl = new URL("/plain", url).href;
-        const baseline = await scrape({ url: plainUrl, waitFor: 100 }, identity);
+        const baseline = await scrape(
+          { url: plainUrl, waitFor: 100 },
+          identity,
+        );
         expect(baseline.markdown).toBe(plainText);
 
         const result = await scrape(
@@ -321,7 +331,10 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
       "keeps original line endings when actions leave plain text unchanged",
       async () => {
         const result = await scrape(
-          { url: new URL("/multiline", url).href, actions: [{ type: "scrape" }] },
+          {
+            url: new URL("/multiline", url).href,
+            actions: [{ type: "scrape" }],
+          },
           identity,
         );
         expect(result.markdown).toBe(multilineText);
@@ -338,15 +351,69 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
             actions: [
               {
                 type: "executeJavascript",
-                script: 'document.querySelector("pre").textContent = "New & improved"',
+                script:
+                  'document.querySelector("pre").textContent = "New & improved"',
               },
               { type: "scrape" },
             ],
           },
           identity,
         );
-        expect(result.actions?.scrapes?.[0].html).toContain("New &amp; improved");
+        expect(result.actions?.scrapes?.[0].html).toContain(
+          "New &amp; improved",
+        );
         expect(result.markdown).toBe("New & improved");
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "serializes Date and URL values the same way in every script mode",
+      async () => {
+        const scripts = [
+          "({v:new Date(0),n:42,u:new URL('http://example.com/a')})",
+          "await Promise.resolve({v:new Date(0),n:42,u:new URL('http://example.com/a')})",
+          "return await Promise.resolve({v:new Date(0),n:42,u:new URL('http://example.com/a')})",
+        ];
+        const result = await scrape(
+          {
+            url,
+            actions: scripts.map(script => ({
+              type: "executeJavascript" as const,
+              script,
+            })),
+          },
+          identity,
+        );
+        const returns = result.actions?.javascriptReturns ?? [];
+        expect(returns).toHaveLength(3);
+        expect(returns[0]).toMatchObject({
+          value: { v: "1970-01-01T00:00:00.000Z", n: 42 },
+        });
+        expect(returns[1]).toEqual(returns[0]);
+        expect(returns[2]).toEqual(returns[0]);
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "keeps line breaks from a multiline innerText edit on a plain-text page",
+      async () => {
+        const result = await scrape(
+          {
+            url: new URL("/plain", url).href,
+            actions: [
+              {
+                type: "executeJavascript",
+                script:
+                  "const el=document.querySelector('pre'); el.innerText = 'First line\\nSecond line'; el.innerText",
+              },
+              { type: "scrape" },
+            ],
+          },
+          identity,
+        );
+        expect(result.markdown).toBe("First line\nSecond line");
       },
       scrapeTimeout,
     );
