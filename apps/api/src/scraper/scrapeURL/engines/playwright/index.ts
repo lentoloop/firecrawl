@@ -6,6 +6,37 @@ import { ProxySelectionError } from "../../error";
 import { robustFetch } from "../../lib/fetch";
 import { getInnerJson } from "@mendable/firecrawl-rs";
 
+const STEALTH_DISABLED_ON_SERVICE =
+  "Stealth mode is not enabled on the Playwright service. Set STEALTH_MODE=true on the Playwright service and make sure it runs a version with stealth support.";
+
+let capabilityCache: { url: string; stealth: boolean; at: number } | undefined;
+
+// An older Playwright service ignores the stealth field and would scrape
+// directly, so confirm support before any request reaches the target.
+async function serviceSupportsStealth(microserviceUrl: string) {
+  const now = Date.now();
+  if (
+    capabilityCache?.url === microserviceUrl &&
+    now - capabilityCache.at < 30_000
+  ) {
+    return capabilityCache.stealth;
+  }
+  let stealth = false;
+  try {
+    const res = await fetch(new URL("/capabilities", microserviceUrl), {
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (res.ok) {
+      const body = (await res.json()) as { stealth?: unknown };
+      stealth = body.stealth === true;
+    }
+  } catch {
+    stealth = false;
+  }
+  capabilityCache = { url: microserviceUrl, stealth, at: now };
+  return stealth;
+}
+
 export async function scrapeURLWithPlaywright(
   meta: Meta,
 ): Promise<EngineScrapeResult> {
@@ -23,6 +54,9 @@ export async function scrapeURLWithPlaywright(
   const microserviceUrl = config.PLAYWRIGHT_MICROSERVICE_URL;
   if (!microserviceUrl) {
     throw new Error("PLAYWRIGHT_MICROSERVICE_URL is not configured");
+  }
+  if (stealth && !(await serviceSupportsStealth(microserviceUrl))) {
+    throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
   }
 
   const response = await robustFetch({
@@ -56,15 +90,17 @@ export async function scrapeURLWithPlaywright(
   });
 
   if (response.proxyError === "stealth_disabled") {
-    throw new ProxySelectionError(
-      "Stealth mode is not enabled on the Playwright service. Set STEALTH_MODE=true on the Playwright service.",
-    );
+    throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
   }
 
   if (response.proxyError === "connection_failed") {
     throw new ProxySelectionError(
       "Could not connect through the configured proxy.",
     );
+  }
+
+  if (stealth && response.proxyUsed !== "stealth") {
+    throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
   }
 
   if (response.contentType?.includes("application/json")) {

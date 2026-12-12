@@ -386,6 +386,11 @@ const scrapePage = async (
   };
 };
 
+// Lets the API confirm stealth support before it sends a stealth scrape.
+app.get('/capabilities', (_req: Request, res: Response) => {
+  res.json({ stealth: stealthEnabled() });
+});
+
 app.get('/health', async (req: Request, res: Response) => {
   try {
     if (!browser) {
