@@ -49,6 +49,13 @@ backend. Only the API is published to the host by default, on port `3002`.
 Self-hosting gives you source and infrastructure control. You also own
 security, availability, capacity, upgrades, data retention, and compliance.
 
+## Browser action scripts
+
+The Playwright service runs `executeJavascript` actions with top-level `await`
+unless the script binds `await` as a name. Detection covers direct bindings such
+as `const await = 40`. A script that binds `await` through destructuring, such as
+`const {await} = obj`, can run in the wrong mode and fail. Rename that binding.
+
 ## Before production
 
 - **If the API will leave a trusted network,** add a complete authentication
