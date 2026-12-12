@@ -18,6 +18,7 @@ import {
   closeStealthBrowser,
   getStealthBrowser,
   parseProxyList,
+  selectRequestProxy,
 } from './helpers/stealth';
 
 dotenv.config();
@@ -465,12 +466,6 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
     throw error;
   }
 
-  if (!PROXY_SERVER) {
-    console.warn(
-      '⚠️ WARNING: No proxy server provided. Your IP address may be blocked.',
-    );
-  }
-
   if (!browser) {
     await initializeBrowser();
   }
@@ -479,7 +474,6 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
 
   let requestContext: BrowserContext | null = null;
   let securityState: ContextSecurityState | null = null;
-  let usesUpstreamProxy = !!PROXY_SERVER;
   let page: Page | null = null;
 
   try {
@@ -492,7 +486,10 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
         )?.[1]
       : undefined;
 
-    const stealthUpstream = stealth ? stealthProxies.pick() : undefined;
+    const { stealthUpstream, usesUpstreamProxy } = selectRequestProxy(
+      PROXY_SERVER,
+      stealth ? stealthProxies : undefined,
+    );
     const contextBundle = await createContext(
       skip_tls_verification,
       userAgentOverride,
@@ -501,7 +498,6 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
         ? await ssrfProxyPortFor(stealthUpstream)
         : ssrfProxyPort,
     );
-    usesUpstreamProxy = stealthUpstream !== undefined || !!PROXY_SERVER;
     requestContext = contextBundle.context;
     securityState = contextBundle.securityState;
     page = await requestContext.newPage();

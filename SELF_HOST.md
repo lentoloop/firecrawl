@@ -72,6 +72,11 @@ then run in a separate browser with the open-source
 `http://user:pass@proxy-1:8000,http://proxy-2:8000`). Without that list, they
 use `PROXY_SERVER` or a direct connection.
 
+If `STEALTH_PROXY_SERVERS` contains an invalid proxy URL, the Playwright
+service logs a warning and ignores the list when stealth mode is off.
+With `STEALTH_MODE=true`, the service stops at startup until you correct
+or remove the invalid entry.
+
 - `proxy: "stealth"` always uses stealth mode. If stealth is not enabled, the
   API returns `SCRAPE_PROXY_SELECTION_ERROR`.
 - `proxy: "auto"` starts with a basic scrape. After an HTTP 401, 403 or 429 it

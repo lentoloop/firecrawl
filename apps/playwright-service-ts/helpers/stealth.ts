@@ -9,14 +9,31 @@ import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 export const stealthEnabled = (): boolean =>
   (process.env.STEALTH_MODE || 'False').toUpperCase() === 'TRUE';
 
-export const parseProxyList = (value: string | undefined): string[] =>
-  (value ?? '')
-    .split(',')
-    .map(entry => entry.trim())
-    .filter(entry => entry.length > 0)
-    .map(entry =>
-      new URL(entry.includes('://') ? entry : `http://${entry}`).toString(),
+export const parseProxyList = (
+  value: string | undefined,
+  enabled = stealthEnabled(),
+): string[] => {
+  try {
+    return (value ?? '')
+      .split(',')
+      .map(entry => entry.trim())
+      .filter(entry => entry.length > 0)
+      .map(entry =>
+        new URL(entry.includes('://') ? entry : `http://${entry}`).toString(),
+      );
+  } catch {
+    // URL errors can include the original input, including proxy credentials.
+    if (enabled) {
+      throw new Error(
+        'Invalid STEALTH_PROXY_SERVERS: expected a comma-separated list of proxy URLs.',
+      );
+    }
+    console.warn(
+      'Ignoring invalid STEALTH_PROXY_SERVERS because STEALTH_MODE is disabled.',
     );
+    return [];
+  }
+};
 
 export class ProxyRotation {
   private next = 0;
@@ -34,6 +51,20 @@ export class ProxyRotation {
     return proxy;
   }
 }
+
+export const selectRequestProxy = (
+  proxyServer: string | null,
+  stealthProxies?: ProxyRotation,
+) => {
+  const stealthUpstream = stealthProxies?.pick();
+  const usesUpstreamProxy = stealthUpstream !== undefined || !!proxyServer;
+  if (!usesUpstreamProxy) {
+    console.warn(
+      '⚠️ WARNING: No proxy server provided. Your IP address may be blocked.',
+    );
+  }
+  return { stealthUpstream, usesUpstreamProxy };
+};
 
 let stealthBrowser: Promise<Browser> | null = null;
 
