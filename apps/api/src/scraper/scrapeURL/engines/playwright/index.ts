@@ -44,7 +44,7 @@ export async function scrapeURLWithPlaywright(
       content: z.string(),
       pageStatusCode: z.number(),
       pageError: z.string().optional(),
-      proxyError: z.literal("connection_failed").optional(),
+      proxyError: z.enum(["connection_failed", "stealth_disabled"]).optional(),
       // Optional: older playwright-service builds don't send it.
       proxyUsed: z.enum(["basic", "stealth"]).optional(),
       contentType: z.string().optional(),
@@ -54,6 +54,12 @@ export async function scrapeURLWithPlaywright(
     mock: meta.mock,
     abort: meta.abort.asSignal(),
   });
+
+  if (response.proxyError === "stealth_disabled") {
+    throw new ProxySelectionError(
+      "Stealth mode is not enabled on the Playwright service. Set STEALTH_MODE=true on the Playwright service.",
+    );
+  }
 
   if (response.proxyError === "connection_failed") {
     throw new ProxySelectionError(

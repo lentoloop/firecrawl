@@ -14,6 +14,16 @@ const STEALTH = !!config.PLAYWRIGHT_STEALTH;
 // For the failure run, start Playwright with STEALTH_PROXY_SERVERS pointing at
 // a closed loopback port and set TEST_UNREACHABLE_STEALTH_PROXY=true.
 const UNREACHABLE = process.env.TEST_UNREACHABLE_STEALTH_PROXY === "true";
+// For the proxy-auth run, point STEALTH_PROXY_SERVERS at
+// http://127.0.0.1:<port> and set TEST_AUTH_FAILING_STEALTH_PROXY_PORT=<port>.
+// The test serves a proxy there that rejects every request with 407.
+const AUTH_PROXY_PORT = Number(
+  process.env.TEST_AUTH_FAILING_STEALTH_PROXY_PORT ?? 0,
+);
+// For the mismatch run, set PLAYWRIGHT_STEALTH=true on the API only and
+// TEST_STEALTH_SERVICE_DISABLED=true.
+const SERVICE_OFF = process.env.TEST_STEALTH_SERVICE_DISABLED === "true";
+const NORMAL = !UNREACHABLE && !AUTH_PROXY_PORT && !SERVICE_OFF;
 const LOCAL = process.env.ALLOW_LOCAL_WEBHOOKS === "true" && !HAS_PROXY;
 
 const BOT_CHECK = `<main><h1 id="verdict">pending</h1></main>
@@ -33,15 +43,39 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
   () => {
     let identity: Identity;
     let server: Server | undefined;
+    let authProxy: Server | undefined;
     let baseUrl: string;
     const gateHits = new Map<string, number>();
 
     beforeAll(async () => {
       identity = await idmux({ name: "v2-scrape-stealth" });
+      if (AUTH_PROXY_PORT) {
+        const proxy = createServer((_req, res) => {
+          res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="test"' });
+          res.end();
+        });
+        proxy.on("connect", (_req, socket) => {
+          socket.end(
+            'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="test"\r\nContent-Length: 0\r\n\r\n',
+          );
+        });
+        authProxy = proxy;
+        await new Promise<void>((resolve, reject) => {
+          proxy.once("error", reject);
+          proxy.listen(AUTH_PROXY_PORT, "127.0.0.1", resolve);
+        });
+      }
       if (!LOCAL) return;
       const fixture = createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://fixture");
         res.setHeader("Content-Type", "text/html");
+        if (url.pathname === "/count") {
+          // Counts every visit that reaches the target directly.
+          const id = url.searchParams.get("id") ?? "";
+          gateHits.set(id, (gateHits.get(id) ?? 0) + 1);
+          res.end("<h1>counted</h1>");
+          return;
+        }
         if (url.pathname === "/gate") {
           // Blocks the first visit for each id, like a rate-limited site.
           const id = url.searchParams.get("id") ?? "";
@@ -71,9 +105,10 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
 
     afterAll(async () => {
       if (server?.listening) await server[Symbol.asyncDispose]();
+      if (authProxy?.listening) await authProxy[Symbol.asyncDispose]();
     });
 
-    testIf(STEALTH && LOCAL && !UNREACHABLE)(
+    testIf(STEALTH && LOCAL && NORMAL)(
       "passes headless checks with proxy stealth and reports it",
       async () => {
         const doc = await scrape(
@@ -87,7 +122,7 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
       scrapeTimeout,
     );
 
-    testIf(STEALTH && LOCAL && !UNREACHABLE)(
+    testIf(STEALTH && LOCAL && NORMAL)(
       "keeps the basic browser for proxy basic",
       async () => {
         const doc = await scrape(
@@ -100,7 +135,7 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
       scrapeTimeout,
     );
 
-    testIf(STEALTH && LOCAL && !UNREACHABLE)(
+    testIf(STEALTH && LOCAL && NORMAL)(
       "retries a blocked auto scrape in stealth mode",
       async () => {
         const id = crypto.randomUUID();
@@ -137,6 +172,74 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
           error: expect.stringMatching(/connect.*proxy/i),
         });
         expect(Date.now() - started).toBeLessThan(scrapeTimeout);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(LOCAL && (!STEALTH || UNREACHABLE))(
+      "never contacts the target directly for explicit stealth",
+      async () => {
+        for (const proxy of ["stealth", "enhanced"] as const) {
+          for (const fastMode of [false, true]) {
+            if (STEALTH && !fastMode) continue; // Chromium sends loopback directly.
+            const id = crypto.randomUUID();
+            const res = await scrapeRaw(
+              {
+                url: `${baseUrl}/count?id=${id}`,
+                proxy,
+                fastMode,
+                timeout: scrapeTimeout,
+              },
+              identity,
+            );
+            expect(res.statusCode).toBe(500);
+            expect(res.body).toMatchObject({
+              success: false,
+              code: "SCRAPE_PROXY_SELECTION_ERROR",
+            });
+            expect(gateHits.get(id) ?? 0).toBe(0);
+          }
+        }
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && AUTH_PROXY_PORT > 0)(
+      "fails a stealth scrape when the stealth proxy rejects credentials",
+      async () => {
+        const res = await scrapeRaw(
+          {
+            url: "http://example.com/",
+            proxy: "stealth",
+            timeout: scrapeTimeout,
+          },
+          identity,
+        );
+        expect(res.statusCode).toBe(500);
+        expect(res.body).toMatchObject({
+          success: false,
+          code: "SCRAPE_PROXY_SELECTION_ERROR",
+          error: expect.stringMatching(/connect.*proxy/i),
+        });
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && SERVICE_OFF)(
+      "reports a proxy selection error when only the API enables stealth",
+      async () => {
+        for (const waitFor of [undefined, 50]) {
+          const res = await scrapeRaw(
+            { url: "http://example.com/", proxy: "stealth", waitFor },
+            identity,
+          );
+          expect(res.statusCode).toBe(500);
+          expect(res.body).toMatchObject({
+            success: false,
+            code: "SCRAPE_PROXY_SELECTION_ERROR",
+            error: expect.stringMatching(/STEALTH_MODE=true/),
+          });
+        }
       },
       scrapeTimeout,
     );

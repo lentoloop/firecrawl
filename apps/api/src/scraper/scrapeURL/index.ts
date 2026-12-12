@@ -949,7 +949,10 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
     // TODO: handle sitemap data, see WebScraper/index.ts:280
     // TODO: ScrapeEvents
 
-    const fallbackList = await buildFallbackList(meta);
+    const fallbackList = keepStealthCapableEngines(
+      meta,
+      await buildFallbackList(meta),
+    );
 
     // Check if actions are requested but no engines support them.
     // Skip when the content was already prefetched (a browser engine already
@@ -1387,6 +1390,46 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
       exchange: engineResult.exchange,
     };
   });
+}
+
+/**
+ * An explicit stealth request must never reach the target without the
+ * stealth browser. Core engines other than Playwright (with
+ * PLAYWRIGHT_STEALTH) fetch directly, so they are dropped. PDF and document
+ * engines stay only when they parse content a browser already downloaded.
+ * Engines added by other packages handle their own proxying.
+ */
+function keepStealthCapableEngines<T extends { engine: string }>(
+  meta: Meta,
+  fallbackList: T[],
+): T[] {
+  const proxy = meta.options.proxy as string;
+  if (proxy !== "stealth" && proxy !== "enhanced") {
+    return fallbackList;
+  }
+  const kept = fallbackList.filter(({ engine }) => {
+    switch (engine) {
+      case "playwright":
+        return config.PLAYWRIGHT_STEALTH;
+      case "pdf":
+        return meta.pdfPrefetch != null;
+      case "document":
+        return meta.documentPrefetch != null;
+      case "fetch":
+      case "wikipedia":
+        return false;
+      default:
+        return true;
+    }
+  });
+  if (kept.length === 0) {
+    throw new ProxySelectionError(
+      config.PLAYWRIGHT_STEALTH
+        ? "No engine can fetch this request through the stealth browser. Remove fastMode or use proxy basic or auto."
+        : "Stealth proxy mode is not enabled on this server. Set PLAYWRIGHT_STEALTH=true on the API and STEALTH_MODE=true on the Playwright service, or use proxy basic or auto.",
+    );
+  }
+  return kept;
 }
 
 export async function scrapeURL(

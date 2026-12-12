@@ -328,14 +328,17 @@ const scrapePage = async (
     throw error;
   }
 
-  // proxy-chain reports HTTP DNS and connection failures as plain-text
-  // responses. Check its body too so a site's own 5xx page stays intact.
+  // proxy-chain reports upstream proxy failures (DNS, refused or reset
+  // connections, bad credentials, timeouts) as short plain-text 590-599
+  // responses, such as 597 "Invalid upstream proxy credentials". No real
+  // site uses these codes, but check the shape too.
   if (
     usesUpstreamProxy &&
     response &&
-    [593, 594].includes(response.status()) &&
+    response.status() >= 590 &&
+    response.status() <= 599 &&
     response.headers()['content-type'] === 'text/plain; charset=utf-8' &&
-    (await response.text()) === response.statusText()
+    (await response.text()).length < 200
   ) {
     throw new ProxyConnectionError();
   }
@@ -437,8 +440,12 @@ app.post('/scrape', async (req: Request, res: Response) => {
   }
 
   if (stealth && !STEALTH_ENABLED) {
-    return res.status(400).json({
-      error: 'Stealth mode is not enabled. Set STEALTH_MODE=true.',
+    // 200 so the API can read proxyError and report a proxy selection error.
+    return res.json({
+      content: '',
+      pageStatusCode: 0,
+      pageError: 'Stealth mode is not enabled. Set STEALTH_MODE=true.',
+      proxyError: 'stealth_disabled',
     });
   }
 

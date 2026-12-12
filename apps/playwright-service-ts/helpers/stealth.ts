@@ -39,10 +39,20 @@ export const getStealthBrowser = (options: LaunchOptions): Promise<Browser> => {
   if (!stealthBrowser) {
     const chromium = addExtra(baseChromium);
     chromium.use(StealthPlugin());
-    stealthBrowser = chromium.launch(options).catch(error => {
-      stealthBrowser = null;
-      throw error;
-    });
+    const launching = chromium.launch(options).then(
+      browser => {
+        // Relaunch on the next request if Chromium exits or crashes.
+        browser.on('disconnected', () => {
+          if (stealthBrowser === launching) stealthBrowser = null;
+        });
+        return browser;
+      },
+      error => {
+        stealthBrowser = null;
+        throw error;
+      },
+    );
+    stealthBrowser = launching;
   }
   return stealthBrowser;
 };
