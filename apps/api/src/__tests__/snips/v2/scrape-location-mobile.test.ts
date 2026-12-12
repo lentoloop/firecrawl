@@ -1,6 +1,14 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { describeIf, HAS_PLAYWRIGHT, HAS_PROXY, TEST_SELF_HOST } from "../lib";
+import {
+  ALLOW_TEST_SUITE_WEBSITE,
+  describeIf,
+  HAS_PLAYWRIGHT,
+  HAS_PROXY,
+  itIf,
+  TEST_SELF_HOST,
+  TEST_SUITE_WEBSITE,
+} from "../lib";
 import { idmux, type Identity, scrape, scrapeRaw, scrapeTimeout } from "./lib";
 
 describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
@@ -22,23 +30,25 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
         identity,
       );
       expect(response.statusCode).toBe(400);
+      const message =
+        "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.";
       expect(response.body).toMatchObject({
         success: false,
-        details: [
-          {
-            path: ["location", "country"],
-            message:
-              "Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.",
-          },
-        ],
+        code: "BAD_REQUEST",
+        error: message,
+        details: [{ path: ["location", "country"], message }],
       });
     },
     scrapeTimeout,
   );
 
-  describeIf(
-    HAS_PLAYWRIGHT && !HAS_PROXY && process.env.ALLOW_LOCAL_WEBHOOKS === "true",
-  )("local echo page", () => {
+  const canScrapeLocal =
+    HAS_PLAYWRIGHT && !HAS_PROXY && process.env.ALLOW_LOCAL_WEBHOOKS === "true";
+  const hasCountryProxy = Object.entries(process.env).some(
+    ([name, address]) => /^PROXY_SERVER_[A-Z]{2}$/.test(name) && !!address,
+  );
+
+  describeIf(canScrapeLocal && !hasCountryProxy)("local echo page", () => {
     const server = createServer((req, res) => {
       res.setHeader("Content-Type", "text/html");
       res.end(`<!doctype html>
@@ -137,4 +147,36 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
       scrapeTimeout,
     );
   });
+
+  // Only bind an explicitly reserved test port, never an operator's proxy.
+  const proxyPort = Number(process.env.TEST_COUNTRY_PROXY_PORT);
+  itIf(
+    canScrapeLocal &&
+      ALLOW_TEST_SUITE_WEBSITE &&
+      proxyPort > 0 &&
+      process.env.PROXY_SERVER_JP === `http://127.0.0.1:${proxyPort}`,
+  )(
+    "routes Japanese requests through the local country proxy without a warning",
+    async () => {
+      const url = new URL("/jp-proxy", TEST_SUITE_WEBSITE).href;
+      const proxy = createServer((req, res) => {
+        res.setHeader("Content-Type", "text/html");
+        res.end(`<main>JP proxy: ${req.url}</main>`);
+      });
+      proxy.listen(proxyPort, "127.0.0.1");
+      await once(proxy, "listening");
+      try {
+        const result = await scrape(
+          { url, location: { country: "JP" }, formats: ["rawHtml"] },
+          identity,
+        );
+        expect(result.rawHtml).toContain(`JP proxy: ${url}`);
+        expect(result.warning).toBeUndefined();
+      } finally {
+        proxy.close();
+        await once(proxy, "close");
+      }
+    },
+    scrapeTimeout,
+  );
 });
