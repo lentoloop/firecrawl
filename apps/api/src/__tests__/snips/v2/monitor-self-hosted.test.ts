@@ -182,6 +182,72 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
     }
   });
 
+  it("rejects target IDs that differ only in letter case", async () => {
+    const id = "0b119ca3-a51a-4440-affe-8757ff9daabb";
+    const response = await monitorCreateRaw(
+      {
+        name: "case-insensitive target IDs",
+        schedule,
+        targets: [
+          { ...scrapeTarget(scrapeTimeout), id },
+          { ...scrapeTarget(scrapeTimeout), id: id.toUpperCase() },
+        ],
+      },
+      identity,
+    );
+    expect(response.statusCode).toBe(400);
+    expect(response.body).toMatchObject({
+      success: false,
+      code: "BAD_REQUEST",
+    });
+  });
+
+  it(
+    "reports why a check failed in the API and the completion webhook",
+    async () => {
+      const created = await monitorCreateRaw(
+        {
+          name: "failure reason",
+          schedule,
+          targets: [{ type: "scrape", urls: [url + "/missing"] }],
+          webhook: { url: url + "/hook", events: ["monitor.check.completed"] },
+        },
+        identity,
+      );
+      expect(created.statusCode).toBe(200);
+      const id = created.body.data.id;
+      try {
+        const checkId = (await monitorRunRaw(id, identity)).body.id;
+        await expect
+          .poll(
+            async () =>
+              (await monitorCheckRaw(id, checkId, identity)).body.data.status,
+            { timeout: scrapeTimeout },
+          )
+          .toBe("failed");
+        const check = (await monitorCheckRaw(id, checkId, identity)).body.data;
+        expect(check.error).toMatch(/All 1 page\(s\) failed/);
+        expect(check.error).toContain(url + "/missing");
+        await expect
+          .poll(() => events.find(event => event.id === checkId), {
+            timeout: scrapeTimeout,
+          })
+          .toBeDefined();
+        const event = events.find(event => event.id === checkId) as unknown as {
+          success: boolean;
+          error?: string;
+          data: Array<{ error: string | null }>;
+        };
+        expect(event.success).toBe(false);
+        expect(event.error).toBe(check.error);
+        expect(event.data[0].error).toBe(check.error);
+      } finally {
+        await monitorDeleteRaw(id, identity);
+      }
+    },
+    2 * scrapeTimeout,
+  );
+
   it.skipIf(!process.env.NUQ_DATABASE_URL)(
     "fails a legacy 2592000000 ms check and releases the monitor for a new run",
     async () => {
@@ -211,6 +277,9 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
         await expect
           .poll(() => status(checkId), { timeout: 10_000 })
           .toBe("failed");
+        expect(
+          (await monitorCheckRaw(id, checkId, identity)).body.data.error,
+        ).toMatch(/scrapeOptions\.timeout/);
         expect(visits).toBe(before);
         expect(
           (await monitorGetRaw(id, identity)).body.data.currentCheckId,
@@ -583,7 +652,7 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
               expect.objectContaining({
                 ...envelope,
                 type: "monitor.check.completed",
-                data: [{ ...ids, status: "completed", summary }],
+                data: [{ ...ids, status: "completed", summary, error: null }],
               }),
             ]),
           );

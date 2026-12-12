@@ -71,3 +71,6 @@ SELECT cron.schedule('nuq_monitor_retention', '17 * * * *', $$
   DELETE FROM nuq.monitor_checks c USING nuq.monitors m
   WHERE c.monitor_id = m.id AND c.finished_at < now() - make_interval(days => (m.definition->>'retentionDays')::int);
 $$);
+
+-- Why a failed check failed, for the API and the completion webhook.
+ALTER TABLE nuq.monitor_checks ADD COLUMN IF NOT EXISTS error text;

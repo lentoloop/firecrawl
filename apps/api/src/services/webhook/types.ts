@@ -170,6 +170,8 @@ interface MonitorCheckCompletedData extends BaseWebhookData {
       removed: number;
       error: number;
     };
+    /** Why the check failed, when it did. */
+    error: string | null;
   }>;
   error?: string;
 }

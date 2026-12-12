@@ -48,6 +48,7 @@ export type Check = {
     | "skipped_overlap";
   summary: Summary;
   estimated_credits: number;
+  error: string | null;
   started_at: Date | null;
   finished_at: Date | null;
   created_at: Date;
@@ -77,6 +78,7 @@ export function publicCheck(row: Check) {
     status: row.status,
     summary: row.summary,
     estimatedCredits: row.estimated_credits,
+    error: row.error ?? null,
     actualCredits: row.finished_at ? 0 : null,
     reservedCredits: null,
     billingStatus: "not_applicable",

@@ -72,7 +72,11 @@ export function scrapePlan(input: z.infer<typeof rawOptions> = {}) {
 
 const target = z
   .strictObject({
-    id: z.uuid().default(uuid),
+    // Postgres stores UUIDs case-insensitively, so compare them in one case.
+    id: z
+      .uuid()
+      .default(uuid)
+      .transform(id => id.toLowerCase()),
     type: z.literal("scrape"),
     urls: z
       .array(URL)

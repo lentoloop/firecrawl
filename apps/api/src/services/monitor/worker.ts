@@ -17,6 +17,7 @@ type Delivery = {
   monitor_id: string;
   summary: Check["summary"];
   status: Check["status"];
+  check_error: string | null;
   url: string | null;
   result: WebhookEventDataMap[WebhookEvent.MONITOR_PAGE]["data"][number] | null;
 };
@@ -33,7 +34,7 @@ async function deliver() {
        UPDATE nuq.monitor_deliveries d SET deliver_at=now()+interval '1 minute'
        FROM ready WHERE d.id=ready.id RETURNING d.*
      )
-     SELECT d.id AS delivery_id,d.attempts,d.check_id,c.monitor_id,c.summary,c.status,
+     SELECT d.id AS delivery_id,d.attempts,d.check_id,c.monitor_id,c.summary,c.status,c.error AS check_error,
        m.team_id,c.webhook,p.url,p.result
      FROM claimed d JOIN nuq.monitor_checks c ON c.id=d.check_id
        JOIN nuq.monitors m ON m.id=c.monitor_id LEFT JOIN nuq.monitor_pages p ON p.id=d.page_id`,
@@ -87,7 +88,15 @@ async function deliver() {
           {
             success: event.status === "completed",
             awaitWebhook: true,
-            data: [{ ...ids, status: event.status, summary: event.summary }],
+            error: event.check_error ?? undefined,
+            data: [
+              {
+                ...ids,
+                status: event.status,
+                summary: event.summary,
+                error: event.check_error ?? null,
+              },
+            ],
           },
           event.delivery_id,
         );
@@ -121,7 +130,10 @@ async function performCheck() {
     await executeCheck(run);
   } catch (error) {
     // Only the current lease holder can finish the check and release the monitor.
-    await finishCheck(run, "failed");
+    await finishCheck(
+      run,
+      error instanceof Error ? error.message : "The check failed",
+    );
     throw error;
   }
   return true;

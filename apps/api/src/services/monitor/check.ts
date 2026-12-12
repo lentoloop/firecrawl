@@ -176,9 +176,15 @@ async function savePage(run: Run, target: Target, url: string) {
 export async function executeCheck(run: Run) {
   for (const target of run.definition.targets) {
     // Previously saved targets may predate the monitor timeout limit.
-    const timeout = monitorTimeout.parse(
+    const parsed = monitorTimeout.safeParse(
       target.scrapeOptions?.timeout ?? 60_000,
     );
+    if (!parsed.success) {
+      throw new Error(
+        `Target ${target.id} has an invalid scrapeOptions.timeout: ${parsed.error.issues[0]?.message ?? "out of range"}. Update the monitor's targets.`,
+      );
+    }
+    const timeout = parsed.data;
     for (const url of target.urls) {
       // Recover after a restart by resuming from the first unrecorded page.
       const {
@@ -197,7 +203,8 @@ export async function executeCheck(run: Run) {
   await finishCheck(run);
 }
 
-export async function finishCheck(run: Run, failure?: "failed") {
+/** Finishes a check. Pass `failure` with a reason when the check itself failed. */
+export async function finishCheck(run: Run, failure?: string) {
   await transaction(async db => {
     const { rows } = await db.query<{ status: Page["status"]; count: number }>(
       "SELECT result->>'status' AS status, count(*)::int AS count FROM nuq.monitor_pages WHERE check_id=$1 GROUP BY 1",
@@ -209,16 +216,28 @@ export async function finishCheck(run: Run, failure?: "failed") {
       summary.totalPages += count;
     }
     const status =
-      failure ??
-      (!summary.error
-        ? "completed"
-        : summary.error === summary.totalPages
-          ? "failed"
-          : "partial");
+      failure !== undefined
+        ? "failed"
+        : !summary.error
+          ? "completed"
+          : summary.error === summary.totalPages
+            ? "failed"
+            : "partial";
+    let error: string | null = failure ?? null;
+    if (error === null && status === "failed") {
+      const {
+        rows: [page],
+      } = await db.query<{ url: string; error: string | null }>(
+        `SELECT url, result->>'error' AS error FROM nuq.monitor_pages
+         WHERE check_id=$1 AND result->>'status'='error' ORDER BY created_at LIMIT 1`,
+        [run.check_id],
+      );
+      error = `All ${summary.totalPages} page(s) failed. First error (${page?.url ?? "unknown URL"}): ${page?.error ?? "unknown error"}`;
+    }
     const saved = await db.query(
-      `UPDATE nuq.monitor_checks SET summary=$3,status=$4,updated_at=now(),finished_at=now(),lease_id=NULL,lease_until=NULL
+      `UPDATE nuq.monitor_checks SET summary=$3,status=$4,error=$5,updated_at=now(),finished_at=now(),lease_id=NULL,lease_until=NULL
        WHERE id=$1 AND lease_id=$2`,
-      [run.check_id, run.lease_id, summary, status],
+      [run.check_id, run.lease_id, summary, status, error],
     );
     if (!saved.rowCount) {
       return;
