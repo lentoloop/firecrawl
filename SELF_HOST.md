@@ -40,6 +40,45 @@ Get this baseline working before swapping backends or adding providers.
 The root `.env` overrides only variables referenced by `docker-compose.yaml`.
 Do not use `apps/api/.env.example` as a drop-in Compose contract.
 
+## Emulate a location or mobile device
+
+With the bundled Playwright service, a `POST /v2/scrape` request can set either
+option independently or combine them.
+
+```json
+{
+  "url": "https://example.com",
+  "location": { "country": "JP", "languages": ["ja-JP", "en-US"] },
+  "mobile": true
+}
+```
+
+The first language sets the browser locale. Playwright sends the list in order
+in `Accept-Language`. If you omit `languages`, the browser uses a default locale
+for the country. Each country has one representative time zone and geolocation.
+For Japan, pages see Tokyo time and coordinates. `mobile: true` uses a Pixel 7
+viewport, user agent and touch input. Explicit `User-Agent` and `Accept-Language`
+headers override the corresponding defaults.
+
+To route traffic through a country-specific proxy, set `PROXY_SERVER_<CC>` on
+**playwright-service** using an uppercase two-letter country code. For example,
+put `PROXY_SERVER_JP=http://proxy.example.com:8080` in the root `.env` and pass
+it through a `docker-compose.override.yaml` file alongside `docker-compose.yaml`.
+
+```yaml
+services:
+  playwright-service:
+    environment:
+      PROXY_SERVER_JP: ${PROXY_SERVER_JP}
+```
+
+Recreate the service after changing its environment. The country proxy takes
+precedence over `PROXY_SERVER`. If it needs credentials, include them in the
+country proxy URL. `PROXY_USERNAME` and `PROXY_PASSWORD` apply only to the
+default proxy. Without a matching country proxy, Playwright uses the default
+proxy or a direct connection. The browser still emulates the location, and
+`data.warning` explains that the egress IP may be outside the requested country.
+
 ## What the stack runs
 
 At this revision, Compose runs the Firecrawl API and workers, Playwright, Redis,

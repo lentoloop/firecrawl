@@ -23,6 +23,8 @@ export async function scrapeURLWithPlaywright(
       wait_after_load: meta.options.waitFor,
       timeout: meta.abort.scrapeTimeout(),
       headers: meta.options.headers,
+      location: meta.options.location,
+      mobile: meta.options.mobile,
       skip_tls_verification: meta.options.skipTlsVerification,
     },
     method: "POST",
@@ -31,6 +33,7 @@ export async function scrapeURLWithPlaywright(
       content: z.string(),
       pageStatusCode: z.number(),
       pageError: z.string().optional(),
+      warning: z.string().optional(),
       contentType: z.string().optional(),
       // Optional: older playwright-service builds don't send it.
       url: z.string().optional(),
@@ -51,6 +54,7 @@ export async function scrapeURLWithPlaywright(
     html: response.content,
     statusCode: response.pageStatusCode,
     error: response.pageError,
+    warning: response.warning,
     contentType: response.contentType,
 
     proxyUsed: "basic",

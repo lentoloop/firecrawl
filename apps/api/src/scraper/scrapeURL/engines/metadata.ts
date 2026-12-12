@@ -59,6 +59,8 @@ const coreEngineSpecsList = [
     quality: 20,
     features: {
       waitFor: true,
+      location: true,
+      mobile: true,
       skipTlsVerification: true,
     },
     method: "scrapeURLWithPlaywright",
