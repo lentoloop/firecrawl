@@ -11,7 +11,7 @@ import type { CrawlStatusParams, RequestWithAuth } from "./types";
 
 const requestSchema = z
   .strictObject({
-    code: z.string().trim().min(1).max(64_000).optional(),
+    code: z.string().trim().min(1).max(100_000).optional(),
     prompt: z.string().trim().min(1).max(8000).optional(),
     language: z.enum(["node", "python", "bash"]).default("node"),
     timeout: z.int().min(1).max(300).default(30),
@@ -158,18 +158,26 @@ async function interact(req: InteractRequest, key: string, base: string) {
   }
 
   const deadline = Date.now() + timeout * 1000;
-  async function call(input: {
-    code?: string;
-    actions?: z.infer<typeof planSchema>["actions"];
-  }) {
-    const timeoutMs = deadline - Date.now();
-    if (timeoutMs <= 0) {
+  async function call(
+    input: {
+      code?: string;
+      actions?: z.infer<typeof planSchema>["actions"];
+      planning?: "inspect" | "cancel";
+    },
+    signal?: AbortSignal,
+  ) {
+    const timeoutMs = signal?.aborted ? 0 : Math.max(0, deadline - Date.now());
+    const timedOut = timeoutMs === 0;
+    if (timedOut && !record.instance) {
       return failure(408, "Interaction timed out.");
     }
+    // Even after the planning budget runs out, wait for Playwright to free
+    // the slot under the same job lock. Cleanup has its own transport grace.
+    const destroy = close || timedOut;
     const response = await fetch(endpoint, {
-      method: close ? "DELETE" : "POST",
+      method: destroy ? "DELETE" : "POST",
       headers: { "Content-Type": "application/json" },
-      body: close
+      body: destroy
         ? undefined
         : JSON.stringify({
             ...input,
@@ -186,13 +194,16 @@ async function interact(req: InteractRequest, key: string, base: string) {
       // browser. Keep an expiry marker for five minutes after the idle TTL.
       record = { id: record.id, instance };
       await redis.set(key, JSON.stringify(record), "PX", idleMs + 300_000);
-    } else if (response.status === 404) {
+    } else if (response.status === 404 && !destroy) {
       await redis.del(key);
       return missing;
-    } else if (close && response.ok) {
+    } else if (destroy && response.ok) {
       await redis.expire(key, 300);
     }
     const body = responseSchema.parse(await response.json());
+    if (timedOut && response.ok) {
+      return failure(408, "Interaction timed out.");
+    }
     return { status: response.status, body };
   }
 
@@ -208,11 +219,12 @@ async function interact(req: InteractRequest, key: string, base: string) {
       "Interact prompts require an AI provider. Configure OPENAI_API_KEY or OLLAMA_BASE_URL.",
     );
   }
-  const page = await call({ code: describePage });
+  const page = await call({ code: describePage, planning: "inspect" });
   if (page.status !== 200 || !("result" in page.body)) {
     return page;
   }
   let plan: z.infer<typeof planSchema>;
+  const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
   try {
     const generated = await generateObject({
       model: getModel("gpt-4o-mini", undefined, {
@@ -228,18 +240,13 @@ async function interact(req: InteractRequest, key: string, base: string) {
         page: page.body.result.slice(0, 16_000),
       }),
       maxRetries: 0,
-      abortSignal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+      abortSignal: signal,
     });
     plan = planSchema.parse(generated.object);
   } catch {
-    return Date.now() >= deadline
-      ? failure(408, "Interaction timed out.")
-      : failure(
-          502,
-          "The AI provider did not return a valid Interact action plan.",
-        );
+    return call({ planning: "cancel" }, signal);
   }
-  return call(plan);
+  return call(plan, signal);
 }
 
 export async function interactController(req: InteractRequest, res: Response) {

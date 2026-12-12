@@ -22,7 +22,7 @@ interface GuardedContext {
 interface Session {
   started: number;
   busy: boolean;
-  idle?: NodeJS.Timeout;
+  expiry?: NodeJS.Timeout;
   browser?: GuardedContext & { page: Page; cdp: CDPSession };
 }
 
@@ -69,12 +69,22 @@ export function mountSessions(
 
   async function destroy(id: string, session: Session) {
     session.busy = true;
-    clearTimeout(session.idle);
+    clearTimeout(session.expiry);
     try {
       await session.browser?.context.close();
     } finally {
       sessions.delete(id);
     }
+  }
+
+  function scheduleExpiry(id: string, session: Session, delay = idleMs) {
+    clearTimeout(session.expiry);
+    session.expiry = setTimeout(() => {
+      destroy(id, session).catch(() =>
+        console.warn('Could not close expired session'),
+      );
+    }, delay);
+    session.expiry.unref();
   }
 
   app.delete('/interact/:id', async (req, res) => {
@@ -98,6 +108,7 @@ export function mountSessions(
       url,
       code,
       actions,
+      planning,
       timeoutMs,
     } = req.body ?? {};
     const existing = sessions.get(id);
@@ -112,16 +123,35 @@ export function mountSessions(
       return failure(res, 400, 'Invalid execution timeout.');
     }
 
+    // The API refreshes its Redis record when the idle period starts,
+    // including when a failed plan leaves the original page intact.
+    function sessionHeaders() {
+      res.set('X-Interact-Instance', instance);
+      res.set('X-Interact-Idle-Ms', String(idleMs));
+    }
+    function rejectPlan(message: string) {
+      if (existing) {
+        sessionHeaders();
+        scheduleExpiry(id, existing);
+      }
+      return failure(res, 502, message);
+    }
+    if (planning === 'cancel') {
+      return rejectPlan(
+        'The AI provider did not return a valid Interact action plan.',
+      );
+    }
+
     let plan: BrowserAction[];
     try {
       plan =
         typeof code === 'string' ? parseInteract(code) : translatePlan(actions);
     } catch (error) {
-      return failure(
-        res,
-        code === undefined ? 502 : 400,
-        error instanceof Error ? error.message : 'Invalid action plan.',
-      );
+      const message =
+        error instanceof Error ? error.message : 'Invalid action plan.';
+      return code === undefined
+        ? rejectPlan(message)
+        : failure(res, 400, message);
     }
     if (!existing && sessions.size >= cap) {
       return failure(res, 429, 'Playwright session capacity reached.');
@@ -131,7 +161,7 @@ export function mountSessions(
     const session: Session = existing ?? { started: Date.now(), busy: true };
     sessions.set(id, session);
     session.busy = true;
-    clearTimeout(session.idle);
+    clearTimeout(session.expiry);
     const deadline = Date.now() + timeoutMs;
     const remaining = () => {
       const ms = deadline - Date.now();
@@ -168,9 +198,7 @@ export function mountSessions(
         }
       }
       const { page, cdp, securityState } = session.browser;
-      // Private response headers are consumed by the API, never by SDK users.
-      res.set('X-Interact-Instance', instance);
-      res.set('X-Interact-Idle-Ms', String(idleMs));
+      sessionHeaders();
       const navigate = async (target: string) => {
         await page.goto(target, { timeout: remaining(), waitUntil: 'load' });
       };
@@ -211,12 +239,14 @@ export function mountSessions(
           sessions.delete(id);
         } else {
           session.busy = false;
-          session.idle = setTimeout(() => {
-            destroy(id, session).catch(() =>
-              console.warn('Could not close idle session'),
-            );
-          }, idleMs);
-          session.idle.unref();
+          // Inspection is only the first half of a prompt. The plan, cancel
+          // or DELETE ends the wait. Bound it if the API disappears instead.
+          const inspecting = planning === 'inspect' && res.statusCode === 200;
+          scheduleExpiry(
+            id,
+            session,
+            inspecting ? Math.max(0, deadline - Date.now()) + 2000 : idleMs,
+          );
         }
       }
     }

@@ -23,6 +23,10 @@ import {
 } from "./lib";
 import type { Identity } from "./lib";
 
+function paddedTitle(size: number) {
+  return "page.title()/*".padEnd(size - 2, "x") + "*/";
+}
+
 async function counts() {
   const response = await fetch(
     new URL("health", config.PLAYWRIGHT_MICROSERVICE_URL),
@@ -66,6 +70,7 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
     const jobs = new Set<string>();
     let plan = "";
     let modelInput = "";
+    let modelDelayMs = 0;
     const server = http.createServer((req, res) => {
       if (req.url === "/v1/chat/completions") {
         modelInput = "";
@@ -76,7 +81,11 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
           })
           .on("end", () => {
             res.setHeader("Content-Type", "application/json");
-            res.end(
+            const respond = (body: string) => {
+              const timer = setTimeout(() => res.end(body), modelDelayMs);
+              res.once("close", () => clearTimeout(timer));
+            };
+            respond(
               JSON.stringify({
                 id: "local",
                 created: 1,
@@ -175,59 +184,64 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
       scrapeTimeout,
     );
 
+    async function withModel(test: (app: express.Express) => Promise<void>) {
+      const original = { ...config };
+      try {
+        Object.assign(config, {
+          OPENAI_BASE_URL: url + "v1",
+          OPENAI_API_KEY: "fixture",
+          MODEL_NAME: "o3-mini",
+          OLLAMA_BASE_URL: undefined,
+        });
+        await asTeam(identity.teamId, test);
+      } finally {
+        modelInput = "";
+        modelDelayMs = 0;
+        Object.assign(config, {
+          OPENAI_BASE_URL: original.OPENAI_BASE_URL,
+          OPENAI_API_KEY: original.OPENAI_API_KEY,
+          MODEL_NAME: original.MODEL_NAME,
+          OLLAMA_BASE_URL: original.OLLAMA_BASE_URL,
+        });
+      }
+    }
+
     it(
       "uses structured model actions on the live page and rejects invalid plans",
       async () => {
         const id = await create();
         const path = `/v2/scrape/${id}/interact`;
-        const original = { ...config };
-        try {
-          Object.assign(config, {
-            OPENAI_BASE_URL: url + "v1",
-            OPENAI_API_KEY: "fixture",
-            MODEL_NAME: "o3-mini",
-            OLLAMA_BASE_URL: undefined,
+        await withModel(async app => {
+          plan = JSON.stringify({
+            actions: [
+              { method: "fill", args: ["#item", "cocoa"] },
+              { method: "click", args: ["#submit"] },
+              { method: "content", args: [] },
+            ],
           });
-          await asTeam(identity.teamId, async app => {
-            plan = JSON.stringify({
-              actions: [
-                { method: "fill", args: ["#item", "cocoa"] },
-                { method: "click", args: ["#submit"] },
-                { method: "content", args: [] },
-              ],
-            });
-            const response = await request(app)
-              .post(path)
-              .send({ prompt: "Order cocoa" });
-            expect(response.status, response.body.error).toBe(200);
-            expect(response.body.result).toContain("Ordered cocoa");
-            expect(modelInput).toContain("Order cocoa");
-            expect(modelInput).toContain("submit");
-            expect(JSON.parse(modelInput).response_format.type).toBe(
-              "json_schema",
-            );
-            plan = JSON.stringify({
-              actions: [
-                { method: "goto", args: [url] },
-                { method: "close", args: [] },
-              ],
-            });
-            expect(
-              (await request(app).post(path).send({ prompt: "Bad plan" }))
-                .status,
-            ).toBe(502);
-          });
-          expect((await run(id, "page.content()")).body.result).toContain(
-            "Ordered cocoa",
+          const response = await request(app)
+            .post(path)
+            .send({ prompt: "Order cocoa" });
+          expect(response.status, response.body.error).toBe(200);
+          expect(response.body.result).toContain("Ordered cocoa");
+          expect(modelInput).toContain("Order cocoa");
+          expect(modelInput).toContain("submit");
+          expect(JSON.parse(modelInput).response_format.type).toBe(
+            "json_schema",
           );
-        } finally {
-          Object.assign(config, {
-            OPENAI_BASE_URL: original.OPENAI_BASE_URL,
-            OPENAI_API_KEY: original.OPENAI_API_KEY,
-            MODEL_NAME: original.MODEL_NAME,
-            OLLAMA_BASE_URL: original.OLLAMA_BASE_URL,
+          plan = JSON.stringify({
+            actions: [
+              { method: "goto", args: [url] },
+              { method: "close", args: [] },
+            ],
           });
-        }
+          expect(
+            (await request(app).post(path).send({ prompt: "Bad plan" })).status,
+          ).toBe(502);
+        });
+        expect((await run(id, "page.content()")).body.result).toContain(
+          "Ordered cocoa",
+        );
       },
       scrapeTimeout,
     );
@@ -269,7 +283,19 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
         expect(await counts()).toMatchObject(before);
         expect((await run(id, "page.url()")).status).toBe(410);
         expect((await stop(id)).status).toBe(404);
+        expect((await run(id, "page.title()")).status).toBe(410);
         expect((await run(randomUUID(), "page.title()")).status).toBe(404);
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "accepts supported code up to 100,000 characters",
+      async () => {
+        const id = await create();
+        expect((await run(id, paddedTitle(64_001))).status).toBe(200);
+        expect((await run(id, paddedTitle(100_000))).body.result).toBe("Order");
+        expect((await run(id, paddedTitle(100_001))).status).toBe(400);
       },
       scrapeTimeout,
     );
@@ -411,6 +437,31 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
     );
 
     const cap = Number(process.env.MAX_INTERACT_SESSIONS);
+    itIf(cap === 2)(
+      "frees the browser slot before returning a prompt planning timeout",
+      async () => {
+        const a = await create();
+        const b = await create();
+        const c = await create();
+        await withModel(async app => {
+          plan = JSON.stringify({ actions: [{ method: "title", args: [] }] });
+          modelDelayMs = 3000;
+          expect((await run(a, "page.title()")).status).toBe(200);
+          const response = await request(app)
+            .post(`/v2/scrape/${b}/interact`)
+            .send({ prompt: "Read the title", timeout: 1 });
+          expect(response.status).toBe(408);
+          expect(modelInput).toContain("Read the title");
+          expect
+            .soft(await counts())
+            .toEqual({ activeSessions: 1, browserContexts: 1 });
+          expect.soft((await run(c, "page.title()")).status).toBe(200);
+          expect((await run(b, "page.title()")).status).toBe(410);
+        });
+      },
+      scrapeTimeout,
+    );
+
     itIf(cap > 0 && cap <= 4)(
       "enforces capacity and reuses a released slot",
       async () => {
@@ -430,6 +481,51 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
     );
 
     const idle = Number(process.env.INTERACT_IDLE_TTL_MS);
+    itIf(idle > 0 && idle <= 5000).each([
+      { name: "valid plan", method: "title", args: [], status: 200 },
+      { name: "invalid method", method: "close", args: [], status: 502 },
+      {
+        name: "invalid arguments",
+        method: "title",
+        args: ["extra"],
+        status: 502,
+      },
+    ])(
+      "keeps the session alive during prompt planning and expires it after the call ($name)",
+      async ({ method, args, status }) => {
+        const id = await create();
+        await withModel(async app => {
+          plan = JSON.stringify({ actions: [{ method: "title", args: [] }] });
+          const read = () =>
+            request(app)
+              .post(`/v2/scrape/${id}/interact`)
+              .send({ prompt: "Read the title", timeout: 10 });
+          const first = await read();
+          expect(first.status).toBe(200);
+          expect(first.body.result).toBe("Order");
+          plan = JSON.stringify({ actions: [{ method, args }] });
+          modelDelayMs = idle + 500;
+          const second = await read();
+          expect(second.status).toBe(status);
+          if (status === 200) {
+            expect(second.body.result).toBe("Order");
+          }
+          await sleep(idle / 2);
+          expect(await counts()).toEqual({
+            activeSessions: 1,
+            browserContexts: 1,
+          });
+          await sleep(idle / 2 + 250);
+          expect(await counts()).toEqual({
+            activeSessions: 0,
+            browserContexts: 0,
+          });
+          expect((await run(id, "page.title()")).status).toBe(410);
+        });
+      },
+      scrapeTimeout,
+    );
+
     itIf(idle > 0 && idle <= 5000)(
       "defers expiry until a long call finishes, then destroys the idle context",
       async () => {
