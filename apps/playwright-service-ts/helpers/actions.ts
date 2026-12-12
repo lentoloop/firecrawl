@@ -1,3 +1,4 @@
+import { Script } from 'node:vm';
 import { errors, type Page } from 'playwright';
 
 // The API validates and defaults these fields with its v2 action schema.
@@ -29,17 +30,32 @@ export class BrowserActionError extends Error {}
 
 const selectorTimeout = 5_000;
 
-async function executeJavascript(page: Page, script: string): Promise<unknown> {
-  if (!/\b(return|await)\b/.test(script)) return page.evaluate(script);
+// Parse without executing. A runtime SyntaxError must never trigger a retry.
+function isScript(script: string): boolean {
+  try {
+    new Script(script);
+    return true;
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+}
 
-  // Compile inside Chromium. A return may belong to an inner function, so
-  // try the expression form first and run the user's code exactly once.
+async function executeJavascript(page: Page, script: string): Promise<unknown> {
+  if (isScript(script)) {
+    // Pass the script as data so Playwright doesn't wrap a leading function
+    // declaration as an expression and lose the script's completion value.
+    return page.evaluate((source) => globalThis.eval(source), script);
+  }
+
+  // Top-level await expressions and explicit returns need an async wrapper.
   return page.evaluate((source) => {
     const expression = source.trim().replace(/;$/, '');
     let run;
     try {
       run = new Function(`return (async () => (\n${expression}\n))()`);
-    } catch {
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
       run = new Function(`return (async () => {\n${source}\n})()`);
     }
     return run();
@@ -62,8 +78,7 @@ async function runAction(
     case 'click': {
       const matches = page.locator(action.selector);
       if (action.all) {
-        await matches.first().waitFor({ timeout: selectorTimeout });
-        // Snapshot the matches in case clicking one removes it from the DOM.
+        // Snapshot the current matches. An empty set is a successful no-op.
         for (const element of await matches.elementHandles()) {
           await element.click({ timeout: selectorTimeout });
         }

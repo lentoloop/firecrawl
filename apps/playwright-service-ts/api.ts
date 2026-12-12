@@ -5,6 +5,7 @@ import {
   BrowserContext,
   Route,
   Request as PlaywrightRequest,
+  type Response as PlaywrightResponse,
   Page,
 } from 'playwright';
 import dotenv from 'dotenv';
@@ -276,9 +277,9 @@ const scrapePage = async (
   console.log(
     `Navigating to ${url} with waitUntil: ${waitUntil} and timeout: ${timeout}ms`,
   );
-  let response;
+  let initialResponse;
   try {
-    response = await page.goto(url, { waitUntil, timeout });
+    initialResponse = await page.goto(url, { waitUntil, timeout });
   } catch (error) {
     if (securityState.blockedNavigationRequestUrl) {
       throw new InsecureConnectionError(
@@ -287,6 +288,27 @@ const scrapePage = async (
       );
     }
     throw error;
+  }
+
+  let navigationResponse: PlaywrightResponse | undefined;
+  if (actions?.length) {
+    // Only a committed main-frame navigation replaces the captured document.
+    // Ignore subresources, iframes and responses such as 204 that leave it intact.
+    let pending: PlaywrightResponse | undefined;
+    page.on('response', (response) => {
+      if (
+        response.request().isNavigationRequest() &&
+        response.frame() === page.mainFrame()
+      ) {
+        pending = response;
+      }
+    });
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame() && pending) {
+        navigationResponse = pending;
+        pending = undefined;
+      }
+    });
   }
 
   if (waitAfterLoad > 0) {
@@ -308,6 +330,7 @@ const scrapePage = async (
   let headers = null,
     content = await page.content(),
     landedUrl = page.url();
+  const response = navigationResponse ?? initialResponse;
   let ct: string | undefined = undefined;
   if (response) {
     headers = await response.allHeaders();
