@@ -308,7 +308,7 @@ interface WaitActionLike {
   selector?: string;
 }
 
-function calculateTotalWaitTime(
+export function calculateTotalWaitTime(
   actions: ReadonlyArray<WaitActionLike> = [],
   waitFor: number = 0,
 ): number {

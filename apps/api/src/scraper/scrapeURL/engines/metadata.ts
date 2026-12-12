@@ -58,6 +58,7 @@ const coreEngineSpecsList = [
     name: "playwright",
     quality: 20,
     features: {
+      actions: true,
       waitFor: true,
       skipTlsVerification: true,
     },

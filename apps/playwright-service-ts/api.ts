@@ -10,6 +10,11 @@ import {
 import dotenv from 'dotenv';
 import UserAgent from 'user-agents';
 import { getError } from './helpers/get_error';
+import {
+  type BrowserAction,
+  BrowserActionError,
+  runActions,
+} from './helpers/actions';
 import { Server } from 'proxy-chain';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
 
@@ -151,6 +156,7 @@ const AD_SERVING_DOMAINS = [
 
 interface UrlModel {
   url: string;
+  actions?: BrowserAction[];
   wait_after_load?: number;
   timeout?: number;
   headers?: { [key: string]: string };
@@ -264,6 +270,8 @@ const scrapePage = async (
   timeout: number,
   checkSelector: string | undefined,
   securityState: ContextSecurityState,
+  actions: BrowserAction[] | undefined,
+  deadline: number,
 ) => {
   console.log(
     `Navigating to ${url} with waitUntil: ${waitUntil} and timeout: ${timeout}ms`,
@@ -293,6 +301,10 @@ const scrapePage = async (
     }
   }
 
+  const actionResults = actions?.length
+    ? await runActions(page, actions, deadline)
+    : undefined;
+
   let headers = null,
     content = await page.content(),
     landedUrl = page.url();
@@ -303,6 +315,7 @@ const scrapePage = async (
       ([key]) => key.toLowerCase() === 'content-type',
     )?.[1];
     if (
+      !actionResults &&
       ct &&
       (ct.toLowerCase().includes('application/json') ||
         ct.toLowerCase().includes('text/plain'))
@@ -314,6 +327,7 @@ const scrapePage = async (
 
   return {
     content,
+    actions: actionResults,
     // Where the returned content came from: page.url() for rendered HTML
     // (covers HTTP 3xx and client-side redirects), response.url() for raw
     // JSON/text bodies, which come from the page.goto response.
@@ -352,12 +366,15 @@ app.get('/health', async (req: Request, res: Response) => {
 app.post('/scrape', async (req: Request, res: Response) => {
   const {
     url,
+    actions,
     wait_after_load = 0,
     timeout = 15000,
     headers,
     check_selector,
     skip_tls_verification = false,
   }: UrlModel = req.body;
+  // Reserve time to deliver a structured action error before the API aborts.
+  const deadline = Date.now() + timeout - 500;
 
   console.log(`================= Scrape Request =================`);
   console.log(`URL: ${url}`);
@@ -501,6 +518,8 @@ app.post('/scrape', async (req: Request, res: Response) => {
       timeout,
       check_selector,
       securityState,
+      actions,
+      deadline,
     );
     const pageError =
       result.status !== 200 ? getError(result.status) : undefined;
@@ -515,12 +534,16 @@ app.post('/scrape', async (req: Request, res: Response) => {
 
     res.json({
       content: result.content,
+      actions: result.actions,
       pageStatusCode: result.status,
       contentType: result.contentType,
       url: result.url,
       ...(pageError && { pageError }),
     });
   } catch (error) {
+    if (error instanceof BrowserActionError) {
+      return res.json({ actionError: error.message });
+    }
     if (error instanceof InsecureConnectionError) {
       return res.json({
         content: '',
