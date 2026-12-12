@@ -1,5 +1,7 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
+import type { TestContext } from "vitest";
+import { config } from "../../../config";
 import {
   ALLOW_TEST_SUITE_WEBSITE,
   describeIf,
@@ -49,8 +51,14 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
   );
 
   describeIf(canScrapeLocal && !hasCountryProxy)("local echo page", () => {
+    const directMarker = "Direct echo probe";
     const server = createServer((req, res) => {
       res.setHeader("Content-Type", "text/html");
+      // An HTTP proxy receives an absolute URL. Only mark origin-form requests.
+      if (req.url === "/probe" && !req.headers.via) {
+        res.end(`<main>${directMarker}</main>`);
+        return;
+      }
       res.end(`<!doctype html>
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <main>
@@ -84,9 +92,30 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
       await once(server, "close");
     });
 
+    // Only Playwright may have PROXY_SERVER_<CC>. Probe it directly so an API
+    // fallback to fetch cannot make a proxied route look direct.
+    async function requireDirectEcho({ skip }: TestContext, country: string) {
+      const response = await fetch(config.PLAYWRIGHT_MICROSERVICE_URL!, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: new URL("/probe", url).href,
+          location: { country },
+        }),
+        signal: AbortSignal.timeout(scrapeTimeout),
+      });
+      expect(response.status).toBe(200);
+      const { content } = await response.json();
+      skip(
+        !content.includes(directMarker),
+        `Playwright did not reach the echo fixture directly for ${country} (possible country proxy)`,
+      );
+    }
+
     it(
       "renders a Japanese mobile page and reports the missing country proxy",
-      async () => {
+      async context => {
+        await requireDirectEcho(context, "JP");
         const result = await scrape(
           {
             url,
@@ -110,7 +139,8 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
 
     it(
       "keeps desktop defaults and honors ordered languages independently of country",
-      async () => {
+      async context => {
+        await requireDirectEcho(context, "DE");
         const result = await scrape(
           {
             url,
