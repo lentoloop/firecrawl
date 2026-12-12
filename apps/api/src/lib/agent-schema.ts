@@ -18,7 +18,13 @@ export function compileAgentSchema(
         : dialect === "https://json-schema.org/draft/2019-09/schema"
           ? Ajv2019
           : Ajv2020;
-  const ajv = new Validator({ strict: false, ownProperties: true });
+  const ajv = new Validator({
+    strict: false,
+    ownProperties: true,
+    // Floating-point division would reject exact decimals such as 19.99 for
+    // multipleOf 0.01.
+    multipleOfPrecision: 9,
+  });
   addFormats(ajv);
   const validate = ajv.compile(schema);
   if ("$async" in validate) {
