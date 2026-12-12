@@ -51,10 +51,11 @@ security, availability, capacity, upgrades, data retention, and compliance.
 
 ## Browser action scripts
 
-The Playwright service runs `executeJavascript` actions with top-level `await`
-unless the script binds `await` as a name. Detection covers direct bindings such
-as `const await = 40`. A script that binds `await` through destructuring, such as
-`const {await} = obj`, can run in the wrong mode and fail. Rename that binding.
+The Playwright service supports top-level `await` in `executeJavascript`
+actions. It keeps classic script behavior for direct declarations such as
+`const await = 40; await + 2;`. A script that binds `await` through
+destructuring, such as `const {await} = obj`, can run in the wrong mode and
+fail. Rename that binding.
 
 ## Before production
 
