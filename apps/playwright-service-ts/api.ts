@@ -25,8 +25,6 @@ dotenv.config();
 const app = express();
 const port = process.env.PORT || 3003;
 
-app.use(express.json());
-
 const BLOCK_MEDIA =
   (process.env.BLOCK_MEDIA || 'False').toUpperCase() === 'TRUE';
 const MAX_CONCURRENT_PAGES = Math.max(
@@ -393,7 +391,11 @@ const scrapePage = async (
   };
 };
 
+// Allow 100,000 Unicode characters, JSON escapes and session metadata.
+app.use('/interact', express.json({ limit: '1mb' }));
 const sessionStats = mountSessions(app, createContext, assertSafeTargetUrl);
+
+app.use(express.json());
 
 app.get('/health', async (req: Request, res: Response) => {
   try {

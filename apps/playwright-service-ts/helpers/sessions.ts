@@ -210,7 +210,7 @@ export function mountSessions(
       const result = output(plan[plan.length - 1], results);
       return res.json({
         success: true,
-        output: result,
+        output: typeof code === 'string' ? undefined : result,
         result,
         stdout: '',
         stderr: '',

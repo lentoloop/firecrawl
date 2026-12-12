@@ -96,9 +96,10 @@ try {
 }
 ```
 
-Send exactly one of `code` or `prompt`. The optional `timeout` is in seconds
-(1–300, default 30). `origin` is accepted. Node code is parsed as up to 50
-standalone calls, with optional `await` and literal arguments.
+Send exactly one of `code` or `prompt`. Code longer than 100,000 characters
+returns HTTP 400. The optional `timeout` is in seconds (1–300, default 30).
+`origin` is accepted. Node code is parsed as up to 50 standalone calls, with
+optional `await` and literal arguments.
 
 | Page call | Behavior |
 | --- | --- |
@@ -109,8 +110,9 @@ standalone calls, with optional `await` and literal arguments.
 | `page.evaluate(script)`, `page.evaluate(() => document.title)` | Evaluate a string or a zero-argument arrow in the browser page. |
 | `page.content()`, `page.title()`, `page.url()`, `page.screenshot()` | Read HTML, title, URL or a PNG data URL. |
 
-The final call supplies `output` and `result` as strings. Object results use
-JSON and commands without a value return an empty string. Python, Bash,
+Both modes return the final call's value as a string in `result`. Only prompt
+responses also include that value in `output`. Object results use JSON and
+commands without a value return an empty string. Python, Bash,
 variables, loops, imports, other APIs and option objects return HTTP 400.
 Caller code never runs in the server process.
 
@@ -137,6 +139,7 @@ then 404 once Redis drops the record.
 | 408 | Execution timed out and the browser context was closed. |
 | 409 | A call is already running on this session. Wait for it to finish. |
 | 410 | The session was closed or expired. Start a new scrape. |
+| 413 | The Playwright service rejected the request body as too large. |
 | 429 | Browser capacity reached. Close another session or retry after one expires. |
 
 ## Admin routes

@@ -23,8 +23,9 @@ import {
 } from "./lib";
 import type { Identity } from "./lib";
 
-function paddedTitle(size: number) {
-  return "page.title()/*".padEnd(size - 2, "x") + "*/";
+function paddedTitle(size: number, padding = "x") {
+  const start = "page.title()/*";
+  return start + padding.repeat(size - start.length - 2) + "*/";
 }
 
 async function counts() {
@@ -72,6 +73,12 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
     let modelInput = "";
     let modelDelayMs = 0;
     const server = http.createServer((req, res) => {
+      if (req.url?.startsWith("/interact/")) {
+        // A service or proxy may reject the body before returning JSON.
+        res.writeHead(413, { "Content-Type": "text/html" });
+        res.end("<h1>Payload Too Large</h1>");
+        return;
+      }
       if (req.url === "/v1/chat/completions") {
         modelInput = "";
         req
@@ -224,6 +231,7 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
             .send({ prompt: "Order cocoa" });
           expect(response.status, response.body.error).toBe(200);
           expect(response.body.result).toContain("Ordered cocoa");
+          expect(response.body.output).toBe(response.body.result);
           expect(modelInput).toContain("Order cocoa");
           expect(modelInput).toContain("submit");
           expect(JSON.parse(modelInput).response_format.type).toBe(
@@ -267,7 +275,7 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
         );
         expect(clicked.status).toBe(200);
         expect(clicked.body.result).toContain("<p>Ordered tea</p>");
-        expect(clicked.body.output).toBe(clicked.body.result);
+        expect(clicked.body).not.toHaveProperty("output");
         expect(await counts()).toMatchObject({
           browserContexts: before.browserContexts + 1,
           activeSessions: 1,
@@ -289,13 +297,58 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_PROXY)(
       scrapeTimeout,
     );
 
+    it.each([
+      { size: 64_001, padding: "x" },
+      { size: 100_000, padding: "x" },
+      { size: 40_000, padding: "茶" },
+      { size: 100_000, padding: "茶" },
+      { size: 100_000, padding: "🍵" },
+    ])(
+      "runs $size characters of code padded with $padding",
+      async ({ size, padding }) => {
+        const id = await create();
+        const response = await run(id, paddedTitle(size, padding));
+        expect(response.status, response.body.error).toBe(200);
+        expect(response.body.result).toBe("Order");
+      },
+      scrapeTimeout,
+    );
+
     it(
-      "accepts supported code up to 100,000 characters",
+      "reports the 100,000-character limit before trimming code",
       async () => {
         const id = await create();
-        expect((await run(id, paddedTitle(64_001))).status).toBe(200);
-        expect((await run(id, paddedTitle(100_000))).body.result).toBe("Order");
-        expect((await run(id, paddedTitle(100_001))).status).toBe(400);
+        for (const code of [
+          paddedTitle(100_001),
+          paddedTitle(100_001, "🍵"),
+          "page.title()".padEnd(100_001),
+        ]) {
+          const response = await run(id, code);
+          expect.soft(response.status).toBe(400);
+          expect.soft(response.body.error).toMatch(/100,?000 characters/i);
+        }
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "reports a non-JSON Playwright body-size rejection as 413",
+      async () => {
+        const id = await create();
+        const original = config.PLAYWRIGHT_MICROSERVICE_URL;
+        try {
+          config.PLAYWRIGHT_MICROSERVICE_URL = url + "scrape";
+          await asTeam(identity.teamId, async app => {
+            const response = await request(app)
+              .post(`/v2/scrape/${id}/interact`)
+              .send({ code: "page.title()" });
+            expect(response.status, response.body.error).toBe(413);
+            expect(response.body.success).toBe(false);
+            expect(response.body.error).toMatch(/too large/i);
+          });
+        } finally {
+          config.PLAYWRIGHT_MICROSERVICE_URL = original;
+        }
       },
       scrapeTimeout,
     );

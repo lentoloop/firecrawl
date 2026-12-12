@@ -11,7 +11,7 @@ import type { CrawlStatusParams, RequestWithAuth } from "./types";
 
 const requestSchema = z
   .strictObject({
-    code: z.string().trim().min(1).max(100_000).optional(),
+    code: z.string().max(100_000).trim().min(1).optional(),
     prompt: z.string().trim().min(1).max(8000).optional(),
     language: z.enum(["node", "python", "bash"]).default("node"),
     timeout: z.int().min(1).max(300).default(30),
@@ -68,7 +68,7 @@ const responseSchema = z.union([
   z.object({ success: z.literal(false), error: z.string() }),
   z.object({
     success: z.literal(true),
-    output: z.string(),
+    output: z.string().optional(),
     result: z.string(),
     stdout: z.string(),
     stderr: z.string(),
@@ -144,6 +144,14 @@ async function interact(req: InteractRequest, key: string, base: string) {
   const close = req.method === "DELETE";
   const parsed = close ? undefined : requestSchema.safeParse(req.body);
   if (parsed && !parsed.success) {
+    for (const issue of parsed.error.issues) {
+      if (issue.code === "too_big" && issue.path[0] === "code") {
+        return failure(
+          400,
+          `Code must be at most ${issue.maximum.toLocaleString("en-US")} characters.`,
+        );
+      }
+    }
     return failure(
       400,
       "Provide exactly one of code or prompt, and a timeout of 1–300 seconds.",
@@ -187,6 +195,11 @@ async function interact(req: InteractRequest, key: string, base: string) {
           }),
       signal: AbortSignal.timeout(timeoutMs + 2000),
     });
+    // A body parser or proxy can reject the request before the JSON handler.
+    if (response.status === 413) {
+      await response.body?.cancel();
+      return failure(413, "The Interact request body is too large.");
+    }
     const instance = response.headers.get("x-interact-instance");
     const idleMs = Number(response.headers.get("x-interact-idle-ms"));
     if (instance && idleMs > 0) {
