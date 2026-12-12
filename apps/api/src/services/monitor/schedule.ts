@@ -62,6 +62,34 @@ export function nextRun(schedule: Schedule, currentDate = new Date()) {
     .toDate();
 }
 
+function hasConsecutiveDays(cron: string) {
+  const [, , day, month, weekday] = cron.split(/\s+/);
+  const dayMs = 86_400_000;
+  // Project the local calendar onto UTC so DST cannot change the date gap.
+  const days = parseExpression(`0 0 ${day} ${month} ${weekday}`, {
+    utc: true,
+    currentDate: Date.UTC(2000, 0, 1) - 1,
+  });
+  let previous = days.next().getTime();
+  // Ordinary weekdays repeat within the first eligible month. For dates,
+  // 2000–01 cover leap and common years, and 2000–27 cover every possible
+  // weekday alignment of both year types when the two fields interact.
+  const end =
+    day === "*" && !/[L#]/.test(weekday)
+      ? previous + 7 * dayMs
+      : Date.UTC(weekday === "*" ? 2002 : 2028, 0, 1);
+  while (previous < end) {
+    // Skip the hours and minutes of the day we already matched.
+    days.reset(previous + dayMs - 1);
+    const next = days.next().getTime();
+    if (next - previous === dayMs) {
+      return true;
+    }
+    previous = next;
+  }
+  return false;
+}
+
 export function scheduleSchema(id: string) {
   return z
     .strictObject({
@@ -80,15 +108,13 @@ export function scheduleSchema(id: string) {
         }
         const parsed = parseExpression(expression, { tz: timezone });
         parsed.next(); // Also rejects impossible dates and invalid time zones.
-        // Check the entire day, including the wrap to the first run next morning.
         const times = parsed.fields.hour.flatMap(h =>
           parsed.fields.minute.map(m => h * 60 + m),
         );
+        const overnight = 1440 - (times.at(-1) ?? 0) + times[0];
         if (
-          times.some(
-            (time, i) =>
-              time - (times[i - 1] ?? (times.at(-1) ?? 0) - 1440) < 5,
-          )
+          times.some((time, i) => i > 0 && time - times[i - 1] < 5) ||
+          (overnight < 5 && hasConsecutiveDays(expression))
         ) {
           throw new Error(minimum);
         }

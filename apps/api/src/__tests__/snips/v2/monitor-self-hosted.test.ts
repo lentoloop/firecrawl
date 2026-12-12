@@ -114,6 +114,40 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
     }
   });
 
+  it.each([
+    ["0,59 0,23 * * 1", 200],
+    ["0,59 0,23 * * *", 400],
+    ["0,59 0,23 1,15 * *", 200],
+    ["0,59 0,23 28,29 2 *", 400],
+    ["0,59 0,23 1,15 1 1", 400],
+  ] as const)("checks the overnight interval for %s", async (cron, status) => {
+    const response = await monitorCreateRaw(
+      {
+        name: "overnight",
+        schedule: { cron, timezone: "UTC" },
+        targets: [{ type: "scrape", urls: [url + "/page"] }],
+      },
+      identity,
+    );
+    try {
+      expect(response.statusCode).toBe(status);
+      if (status === 400) {
+        expect(response.body).toMatchObject({
+          code: "BAD_REQUEST",
+          error: expect.stringContaining(
+            "Monitor checks must be at least 5 minutes apart",
+          ),
+        });
+      } else {
+        expect(response.body.data.schedule.cron).toBe(cron);
+      }
+    } finally {
+      if (response.body.data?.id) {
+        await monitorDeleteRaw(response.body.data.id, identity);
+      }
+    }
+  });
+
   const scrapeTarget = (timeout: number) => ({
     type: "scrape" as const,
     urls: [url + "/page"],
@@ -202,6 +236,16 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
     });
   });
 
+  function expectFailureReason(checkId: string, error: string) {
+    expect(error).toContain(url + "/missing");
+    expect(events.find(event => event.id === checkId)).toMatchObject({
+      type: "monitor.check.completed",
+      success: false,
+      error,
+      data: [{ error }],
+    });
+  }
+
   it(
     "reports why a check failed in the API and the completion webhook",
     async () => {
@@ -219,28 +263,14 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
       try {
         const checkId = (await monitorRunRaw(id, identity)).body.id;
         await expect
-          .poll(
-            async () =>
-              (await monitorCheckRaw(id, checkId, identity)).body.data.status,
-            { timeout: scrapeTimeout },
-          )
-          .toBe("failed");
-        const check = (await monitorCheckRaw(id, checkId, identity)).body.data;
-        expect(check.error).toMatch(/All 1 page\(s\) failed/);
-        expect(check.error).toContain(url + "/missing");
-        await expect
           .poll(() => events.find(event => event.id === checkId), {
             timeout: scrapeTimeout,
           })
           .toBeDefined();
-        const event = events.find(event => event.id === checkId) as unknown as {
-          success: boolean;
-          error?: string;
-          data: Array<{ error: string | null }>;
-        };
-        expect(event.success).toBe(false);
-        expect(event.error).toBe(check.error);
-        expect(event.data[0].error).toBe(check.error);
+        const check = (await monitorCheckRaw(id, checkId, identity)).body.data;
+        expect(check.status).toBe("failed");
+        expect(check.error).toMatch(/All 1 page\(s\) failed/);
+        expectFailureReason(checkId, check.error);
       } finally {
         await monitorDeleteRaw(id, identity);
       }
@@ -493,8 +523,14 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
           .set("Authorization", `Bearer ${identity.apiKey}`);
         expect(last.body.next).toBeNull();
         expect(last.body.data.pages).toMatchObject([
-          { url: url + "/missing", status: "error", error: expect.any(String) },
+          {
+            url: url + "/missing",
+            status: "error",
+            error: expect.stringMatching(/\S/),
+          },
         ]);
+        expectFailureReason(checkId, first.data.error);
+        expect(first.data.error).toContain(last.body.data.pages[0].error);
       } finally {
         await monitorDeleteRaw(id, identity);
       }

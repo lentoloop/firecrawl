@@ -224,7 +224,7 @@ export async function finishCheck(run: Run, failure?: string) {
             ? "failed"
             : "partial";
     let error: string | null = failure ?? null;
-    if (error === null && status === "failed") {
+    if (error === null && summary.error > 0) {
       const {
         rows: [page],
       } = await db.query<{ url: string; error: string | null }>(
@@ -232,7 +232,8 @@ export async function finishCheck(run: Run, failure?: string) {
          WHERE check_id=$1 AND result->>'status'='error' ORDER BY created_at LIMIT 1`,
         [run.check_id],
       );
-      error = `All ${summary.totalPages} page(s) failed. First error (${page?.url ?? "unknown URL"}): ${page?.error ?? "unknown error"}`;
+      const failed = status === "partial" ? `${summary.error} of` : "All";
+      error = `${failed} ${summary.totalPages} page(s) failed. First error (${page?.url ?? "unknown URL"}): ${page?.error ?? "unknown error"}`;
     }
     const saved = await db.query(
       `UPDATE nuq.monitor_checks SET summary=$3,status=$4,error=$5,updated_at=now(),finished_at=now(),lease_id=NULL,lease_until=NULL
