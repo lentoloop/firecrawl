@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { webhookSchema } from "./schema";
+import type { monitorWebhookSchema, webhookSchema } from "./schema";
 import type { Document, DocumentMetadata } from "../../controllers/v2/types";
 
 interface ExtractWebhookResult {
@@ -45,7 +45,9 @@ export type WebhookEventDataMap = {
   [WebhookEvent.MONITOR_CHECK_COMPLETED]: MonitorCheckCompletedData;
 };
 
-export type WebhookConfig = z.infer<typeof webhookSchema>;
+export type WebhookConfig = z.infer<
+  typeof webhookSchema | typeof monitorWebhookSchema
+>;
 
 interface WebhookDocument {
   content?: string;

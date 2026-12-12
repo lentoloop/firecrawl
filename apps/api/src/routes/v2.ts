@@ -21,6 +21,7 @@ import { crawlController } from "../controllers/v2/crawl";
 import { crawlParamsPreviewController } from "../controllers/v2/crawl-params-preview";
 import { crawlParamsPreviewDeprecationMiddleware } from "../lib/crawl-params-preview-deprecation";
 import { crawlStatusController } from "../controllers/v2/crawl-status";
+import { monitorRouter } from "../controllers/v2/monitor";
 import { mapController } from "../controllers/v2/map";
 import { crawlErrorsController } from "../controllers/v2/crawl-errors";
 import { ongoingCrawlsController } from "../controllers/v2/crawl-ongoing";
@@ -50,6 +51,12 @@ const authMiddleware: typeof sharedAuthMiddleware = (mode, options = {}) =>
 
 export const v2Router = express.Router();
 expressWs(express()).applyTo(v2Router);
+
+v2Router.use(
+  "/monitor",
+  authMiddleware(RateLimiterMode.Account),
+  monitorRouter,
+);
 
 const parseUpload = multer({
   storage: multer.memoryStorage(),

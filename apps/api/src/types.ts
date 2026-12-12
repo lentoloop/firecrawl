@@ -30,6 +30,7 @@ type ScrapeJobCommon = {
   monitoring?: {
     monitorId: string;
     checkId: string;
+    leaseId?: string;
     targetId: string;
     source: "explicit" | "discovered";
   };
