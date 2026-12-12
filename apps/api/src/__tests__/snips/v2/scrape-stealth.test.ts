@@ -72,7 +72,7 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
         if (url.pathname === "/lang") {
           // Serves a different page for the caller's own language.
           res.end(
-            req.headers["accept-language"] === "de-DE"
+            req.headers["accept-language"] === "de-DE,de;q=0.8,en;q=0.4"
               ? "<h1>german-edition</h1>"
               : "<h1>default-edition</h1>",
           );
@@ -168,7 +168,7 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
           {
             url: `${baseUrl}/lang`,
             proxy: "stealth",
-            headers: { "accept-language": "de-DE" },
+            headers: { "accept-language": "de-DE,de;q=0.8,en;q=0.4" },
           },
           identity,
         );

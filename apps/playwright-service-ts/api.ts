@@ -583,16 +583,23 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
           ([k]) => k.toLowerCase() === 'accept-language',
         )?.[1]
       : undefined;
-    if (stealth && (userAgentOverride || acceptLanguageOverride)) {
+    if (stealth && userAgentOverride) {
       const cdp = await requestContext.newCDPSession(page);
       await cdp.send('Network.setUserAgentOverride', {
-        userAgent:
-          userAgentOverride ??
-          (await page.evaluate(() => navigator.userAgent)),
-        ...(acceptLanguageOverride
-          ? { acceptLanguage: acceptLanguageOverride }
-          : {}),
+        userAgent: userAgentOverride,
       });
+    }
+    // Chromium rewrites the weights of an acceptLanguage override, so the
+    // caller's exact value is set on each request instead.
+    if (stealth && acceptLanguageOverride) {
+      await page.route('**/*', route =>
+        route.fallback({
+          headers: {
+            ...route.request().headers(),
+            'accept-language': acceptLanguageOverride,
+          },
+        }),
+      );
     }
 
     const result = await scrapePage(
