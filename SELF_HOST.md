@@ -67,15 +67,17 @@ curl -X POST http://localhost:3002/v2/agent \
 
 Use the returned `id` to poll `GET /v2/agent/{id}`. A run starts in
 `processing`. A `completed` run returns the requested JSON in `data` and the
-URLs of pages read in `sources` and the SDK's `message` field.
+URLs of pages read in `sources` and the SDK's `message` field. The status
+response includes `safe` only when the request sets `safe: true`.
 Without a schema, `data` contains `result` and
 `sources`. Supply `strictConstrainToURLs: true` with `urls` to disable search
 and limit page selection to those URLs. Normal scrape redirects still apply.
 
 Cancel with `DELETE /v2/agent/{id}`. A successful cancellation returns
 `{"success":true}` and subsequent polls report `failed` with a cancellation
-error. Cancelling a finished run returns HTTP 409. Unknown or expired IDs
-return HTTP 404. Redis retains results for 24 hours.
+error. Cancelling a finished run returns HTTP 409. Once the deadline passes,
+a timed-out run keeps its time limit error even if you haven't polled it.
+Unknown or expired IDs return HTTP 404. Redis retains results for 24 hours.
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
@@ -84,9 +86,10 @@ return HTTP 404. Redis retains results for 24 hours.
 | `AGENT_TIMEOUT_MS` | 120000 | Total milliseconds, including queue time (1000–3600000) |
 
 Exceeding a limit returns `status: "failed"` with a step, page, or time limit
-error and no `data`. Each decision counts as one local credit. Hitting a
-lower `maxCredits` budget also sets `stopReason: "credit_limit_reached"`.
-This count does not measure provider charges.
+error and no `data`. Each decision counts toward the local `maxCredits` budget.
+Hitting that budget also sets `stopReason: "credit_limit_reached"`. Completed
+runs report one credit per decision in `creditsUsed`. Failed runs always report
+`creditsUsed: 0`. These counts do not measure provider charges.
 
 Self-hosted Agent supports single-turn extraction. Spark model names are
 accepted for client compatibility. The configured local provider runs the job.

@@ -28,6 +28,10 @@ const outcome = z.discriminatedUnion("status", [
 ]);
 const terminal = z.object({ expiresAt: z.string(), outcome });
 export type AgentOutcome = z.infer<typeof outcome>;
+const timeout: AgentOutcome = {
+  status: "failed",
+  error: "Agent time limit reached",
+};
 
 export async function createAgent(
   team: string,
@@ -58,25 +62,28 @@ export async function finishAgent(
   redis = getRedisConnection(),
   deadline?: number,
 ) {
-  const record = {
-    expiresAt: new Date(Date.now() + retention * 1000).toISOString(),
-    outcome: result,
-  };
-  // A command sent just before disconnect can still reach Redis after expiry.
+  const expiresAt = new Date(Date.now() + retention * 1000).toISOString();
+  const record = (outcome: AgentOutcome) =>
+    JSON.stringify({ expiresAt, outcome });
+  // DELETE may be the first request after expiry. Record the timeout atomically
+  // and report an already-finished job to the caller in that case.
   return await redis.eval(
-    `if redis.call('HEXISTS', KEYS[1], 'meta') == 0 then return -1 end
-     if ARGV[3] ~= '' then
-       local now = redis.call('TIME')
-       if now[1] * 1000 + math.floor(now[2] / 1000) >= tonumber(ARGV[3]) then return 0 end
-     end
-     if redis.call('HSETNX', KEYS[1], 'result', ARGV[1]) == 0 then return 0 end
+    `local meta = redis.call('HGET', KEYS[1], 'meta')
+     if not meta then return -1 end
+     local now = redis.call('TIME')
+     local nowMs = now[1] * 1000 + math.floor(now[2] / 1000)
+     if ARGV[3] ~= '' and nowMs >= tonumber(ARGV[3]) then return 0 end
+     local expired = nowMs >= cjson.decode(meta).deadline
+     local result = expired and ARGV[4] or ARGV[1]
+     if redis.call('HSETNX', KEYS[1], 'result', result) == 0 then return 0 end
      redis.call('EXPIRE', KEYS[1], ARGV[2])
-     return 1`,
+     return expired and 0 or 1`,
     1,
     key(team, id),
-    JSON.stringify(record),
+    record(result),
     retention,
     deadline ?? "",
+    record(timeout),
   );
 }
 
@@ -94,15 +101,7 @@ export async function readAgent(
   let result = rawResult;
   if (!result && Date.now() >= meta.deadline) {
     // Also bound time spent backlogged or waiting for a worker.
-    await finishAgent(
-      team,
-      id,
-      {
-        status: "failed",
-        error: "Agent time limit reached",
-      },
-      redis,
-    );
+    await finishAgent(team, id, timeout, redis);
     result = await redis.hget(name, "result");
   }
   if (result) {

@@ -90,7 +90,10 @@ export async function agentStatusController(
       .status(404)
       .json({ success: false, error: "Agent job not found" });
   }
-  const { deadline: _deadline, ...status } = job;
+  const { deadline: _deadline, safe, ...status } = job;
+  if (status.status === "failed") {
+    status.creditsUsed = 0;
+  }
   // Typed SDKs expose message even when they discard additional fields.
   const message =
     status.status === "completed"
@@ -101,6 +104,7 @@ export async function agentStatusController(
     threadTurn: 1,
     mode: "extract",
     ...status,
+    safe: safe || undefined,
     message,
   });
 }

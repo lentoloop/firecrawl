@@ -241,16 +241,19 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
         const { id, threadId } = await submit({
           prompt: "Find the tea price",
           schema,
+          safe: false,
         });
         const result = await poll(id);
         expect(result).toMatchObject({
           status: "completed",
           threadId,
           threadTurn: 1,
+          creditsUsed: 3,
           sources: [`${fixture}/a`],
           message: expect.stringContaining(`${fixture}/a`),
         });
         expect(result.data).toEqual({ price: 37 });
+        expect(result).not.toHaveProperty("safe");
         expect(searches).toBe(1);
         expect(reads).toContain("/a");
         await cancel(id).expect(409);
@@ -265,9 +268,11 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
           prompt: "summary-only",
           urls: [`${fixture}/a`],
           strictConstrainToURLs: true,
+          safe: true,
         });
         expect(await poll(id)).toMatchObject({
           status: "completed",
+          safe: true,
           data: { result: "Oolong costs 37", sources: [`${fixture}/a`] },
         });
         expect(searches).toBe(0);
@@ -308,6 +313,7 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
           status: "failed",
           error: expect.stringMatching(/schema/i),
         });
+        expect(result.creditsUsed).toBe(0);
         expect(result).not.toHaveProperty("data");
       },
       scrapeTimeout,
@@ -328,6 +334,7 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
           data: { price: 37 },
         });
         expect(result).not.toHaveProperty("effort");
+        expect(result).not.toHaveProperty("safe");
       },
       scrapeTimeout,
     );
@@ -375,6 +382,7 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
           error: expect.stringMatching(error),
         });
         expect(result).not.toHaveProperty("data");
+        expect(result.creditsUsed).toBe(0);
         if (prompt === "credit") {
           expect(result.stopReason).toBe("credit_limit_reached");
         }
@@ -389,6 +397,23 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
         if (prompt === "loop-read") {
           expect(new Set(reads).size).toBe(Number(process.env.AGENT_MAX_PAGES));
         }
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "preserves the timeout when DELETE is the first request after expiry",
+      async () => {
+        const { id } = await submit({ prompt: "stall" });
+        await sleep(Number(process.env.AGENT_TIMEOUT_MS) + 1000);
+        expect(interrupted).toBe(true);
+        const cancellation = await cancel(id);
+        const result = await poll(id);
+        expect(result.status).toBe("failed");
+        expect(result.error).toBe("Agent time limit reached");
+        expect(result.creditsUsed).toBe(0);
+        expect(result).not.toHaveProperty("data");
+        expect(cancellation.status).toBe(409);
       },
       scrapeTimeout,
     );
@@ -411,6 +436,7 @@ describeIf(TEST_SELF_HOST)("Self-hosted Agent", () => {
         expect(await poll(id)).toMatchObject({
           status: "failed",
           error: expect.stringMatching(/cancelled/i),
+          creditsUsed: 0,
         });
       },
       scrapeTimeout,
