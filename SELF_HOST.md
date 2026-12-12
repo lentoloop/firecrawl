@@ -70,6 +70,75 @@ security, availability, capacity, upgrades, data retention, and compliance.
 Treat the Kubernetes and Helm examples as versioned starting points, not as
 evidence that these production decisions have been made for you.
 
+## Interact with a scrape
+
+Use `data.metadata.scrapeId` from a successful `POST /v2/scrape`. Within
+10 minutes, send the first command to `POST /v2/scrape/{jobId}/interact`.
+It opens the scraped URL in a new Playwright context. Cookies, headers and
+actions from the original scrape are not replayed. Scrapes with zero data
+retention enabled cannot start sessions. Later commands use the same
+page. Use the same authenticated team for every request. With the default open
+authentication, all clients share one team.
+
+```js
+const doc = await app.scrape("https://example.org/shop");
+const id = doc.metadata.scrapeId;
+try {
+  await app.interact(id, { code: 'await page.fill("#query", "tea")' });
+  const response = await app.interact(id, {
+    code: 'await page.click("#search"); await page.content()',
+    language: "node",
+    timeout: 30,
+  });
+  console.log(response.result);
+} finally {
+  await app.stopInteraction(id);
+}
+```
+
+Send exactly one of `code` or `prompt`. The optional `timeout` is in seconds
+(1–300, default 30). `origin` is accepted. Node code is parsed as up to 50
+standalone calls, with optional `await` and literal arguments.
+
+| Page call | Behavior |
+| --- | --- |
+| `page.goto(url)` | Navigate to an absolute HTTP(S) URL through the scrape service's network checks. |
+| `page.click(selector)`, `page.fill(selector, text)`, `page.type(selector, text)` | Click, replace text or type at the current cursor. |
+| `page.press(selector, key)`, `page.keyboard.press(key)` | Press a key on an element or the focused page. |
+| `page.waitForSelector(selector)`, `page.waitForTimeout(ms)` | Wait for visibility or a delay. |
+| `page.evaluate(script)`, `page.evaluate(() => document.title)` | Evaluate a string or a zero-argument arrow in the browser page. |
+| `page.content()`, `page.title()`, `page.url()`, `page.screenshot()` | Read HTML, title, URL or a PNG data URL. |
+
+The final call supplies `output` and `result` as strings. Object results use
+JSON and commands without a value return an empty string. Python, Bash,
+variables, loops, imports, other APIs and option objects return HTTP 400.
+Caller code never runs in the server process.
+
+For `prompt`, configure OpenAI (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`)
+or Ollama (`OLLAMA_BASE_URL`) with a structured-output model (`MODEL_NAME`).
+The API sends the instruction and a limited description of the live page to
+the configured provider. Use this only when that data may be shared. It
+validates one JSON action list against the supported calls before executing it.
+Without a provider, a prompt returns 503. Invalid model output returns 502.
+
+Use `DELETE /v2/scrape/{jobId}/interact` to close a session. Idle time starts
+after a call finishes. Set `INTERACT_IDLE_TTL_MS` (default 300000) and
+`MAX_INTERACT_SESSIONS` (default 5) in the Playwright service environment.
+For Compose, add these variables to the service in an override file. Its private
+`/health` reports active sessions and browser contexts. Use a single service
+instance or sticky routing. Restarting the service loses all open pages.
+The API stores the pending URL in Redis and replaces it with an opaque session
+record on first use. Closed and expired sessions return 410 for five minutes,
+then 404 once Redis drops the record.
+
+| HTTP status | Meaning |
+| --- | --- |
+| 404 | Unknown scrape, different team, missing browser after restart, or DELETE without a live session. |
+| 408 | Execution timed out and the browser context was closed. |
+| 409 | A call is already running on this session. Wait for it to finish. |
+| 410 | The session was closed or expired. Start a new scrape. |
+| 429 | Browser capacity reached. Close another session or retry after one expires. |
+
 ## Admin routes
 
 The key-protected routes on the main API port, `/admin/ops/...` and

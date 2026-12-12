@@ -17,6 +17,7 @@ import {
   runActions,
 } from './helpers/actions';
 import { Server } from 'proxy-chain';
+import { mountSessions } from './helpers/sessions';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
 
 dotenv.config();
@@ -392,6 +393,8 @@ const scrapePage = async (
   };
 };
 
+const sessionStats = mountSessions(app, createContext, assertSafeTargetUrl);
+
 app.get('/health', async (req: Request, res: Response) => {
   try {
     if (!browser) {
@@ -405,6 +408,8 @@ app.get('/health', async (req: Request, res: Response) => {
 
     res.status(200).json({
       status: 'healthy',
+      ...sessionStats(),
+      browserContexts: browser.contexts().length,
       maxConcurrentPages: MAX_CONCURRENT_PAGES,
       activePages: MAX_CONCURRENT_PAGES - pageSemaphore.getAvailablePermits(),
     });
