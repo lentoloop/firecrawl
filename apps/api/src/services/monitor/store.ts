@@ -28,6 +28,12 @@ export type Monitor = {
   updated_at: Date;
 };
 
+export type Run = Monitor & {
+  check_id: string;
+  lease_id: string;
+  webhook: Definition["webhook"];
+};
+
 export type Check = {
   id: string;
   monitor_id: string;
@@ -121,8 +127,8 @@ export async function enqueue(
     rows: [check],
   } = await db.query<Check>(
     `INSERT INTO nuq.monitor_checks
-      (id, monitor_id, trigger, scheduled_for, status, summary, estimated_credits, finished_at, lease_until)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $8 THEN now() END,now()) RETURNING *`,
+      (id, monitor_id, trigger, scheduled_for, status, summary, estimated_credits, finished_at, lease_until, webhook)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $8 THEN now() END,now(),$9) RETURNING *`,
     [
       uuid(),
       monitor.id,
@@ -133,6 +139,7 @@ export async function enqueue(
       pageCount(monitor.definition) *
         (monitor.definition.goal && monitor.definition.judgeEnabled ? 2 : 1),
       overlap,
+      overlap ? null : JSON.stringify(monitor.definition.webhook),
     ],
   );
   await db.query(
@@ -158,9 +165,7 @@ export async function scheduleDue() {
 // No connection or row lock is held while waiting for NuQ. A worker that
 // loses its lease cannot publish pages or complete a re-claimed check.
 export async function claimCheck() {
-  const { rows } = await nuqPool.query<
-    Monitor & { check_id: string; lease_id: string }
-  >(
+  const { rows } = await nuqPool.query<Run>(
     `WITH ready AS (
       SELECT id FROM nuq.monitor_checks
       WHERE status IN ('queued','running') AND lease_until<=now()
@@ -170,7 +175,7 @@ export async function claimCheck() {
       lease_until=now()+interval '2 minutes', started_at=COALESCE(started_at,now()), updated_at=now()
     FROM ready, nuq.monitors m
     WHERE c.id=ready.id AND m.current_check_id=c.id AND c.monitor_id=m.id
-    RETURNING m.*, c.id AS check_id, c.lease_id`,
+    RETURNING m.*, c.id AS check_id, c.lease_id, c.webhook`,
   );
   return rows[0];
 }

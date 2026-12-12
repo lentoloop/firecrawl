@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS nuq.monitor_deliveries (
 CREATE INDEX IF NOT EXISTS monitor_deliveries_due ON nuq.monitor_deliveries (deliver_at) WHERE deliver_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS monitor_deliveries_check ON nuq.monitor_deliveries (check_id);
 
+-- Freeze subscriptions, destination, headers and metadata at enqueue, including
+-- retries. SQL NULL marks an old row without a snapshot. JSON null means off.
+ALTER TABLE nuq.monitor_checks ADD COLUMN IF NOT EXISTS webhook jsonb;
+UPDATE nuq.monitor_checks c SET webhook = m.definition->'webhook'
+FROM nuq.monitors m
+WHERE c.monitor_id = m.id AND c.webhook IS NULL
+  AND (c.status IN ('queued', 'running') OR EXISTS (
+      SELECT 1 FROM nuq.monitor_deliveries d WHERE d.check_id = c.id
+  ));
+
 SELECT cron.schedule('nuq_monitor_retention', '17 * * * *', $$
   DELETE FROM nuq.monitor_checks c USING nuq.monitors m
   WHERE c.monitor_id = m.id AND c.finished_at < now() - make_interval(days => (m.definition->>'retentionDays')::int);

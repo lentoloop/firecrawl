@@ -117,14 +117,8 @@ monitorRouter.patch(
           : patch.schedule || !current.next_run_at
             ? nextRun(settings.schedule)
             : current.next_run_at;
-      if (patch.webhook !== undefined) {
-        // Pending deliveries must never be redirected to a replacement endpoint.
-        await db.query(
-          `DELETE FROM nuq.monitor_deliveries d USING nuq.monitor_checks c
-        WHERE d.check_id=c.id AND c.monitor_id=$1`,
-          [id],
-        );
-      }
+      // Webhook edits apply to future checks. Queued and running checks and
+      // their pending deliveries keep the configuration captured at enqueue.
       const { rows } = await db.query<Monitor>(
         `UPDATE nuq.monitors SET definition=$2, status=$3, next_run_at=$4, updated_at=now() WHERE id=$1 RETURNING *`,
         [id, settings, state, next],

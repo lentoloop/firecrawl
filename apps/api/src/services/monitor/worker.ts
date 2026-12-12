@@ -4,7 +4,7 @@ import { logger } from "../../lib/logger";
 import { createWebhookSender, WebhookEvent } from "../webhook";
 import type { WebhookEventDataMap } from "../webhook/types";
 import { nuqPool } from "../worker/nuq";
-import { executeCheck } from "./check";
+import { executeCheck, finishCheck } from "./check";
 import { claimCheck, scheduleDue } from "./store";
 import type { Monitor, Check } from "./store";
 
@@ -34,7 +34,7 @@ async function deliver() {
        FROM ready WHERE d.id=ready.id RETURNING d.*
      )
      SELECT d.id AS delivery_id,d.attempts,d.check_id,c.monitor_id,c.summary,c.status,
-       m.team_id,m.definition->'webhook' AS webhook,p.url,p.result
+       m.team_id,c.webhook,p.url,p.result
      FROM claimed d JOIN nuq.monitor_checks c ON c.id=d.check_id
        JOIN nuq.monitors m ON m.id=c.monitor_id LEFT JOIN nuq.monitor_pages p ON p.id=d.page_id`,
   );
@@ -117,7 +117,13 @@ async function performCheck() {
   if (!run) {
     return false;
   }
-  await executeCheck(run);
+  try {
+    await executeCheck(run);
+  } catch (error) {
+    // Only the current lease holder can finish the check and release the monitor.
+    await finishCheck(run, "failed");
+    throw error;
+  }
   return true;
 }
 

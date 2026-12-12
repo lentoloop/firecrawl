@@ -36,16 +36,22 @@ function textCron(text: string, id: string) {
     if (!hours && step < 5) {
       throw new Error(minimum);
     }
-    if (step > 0 && step <= period) {
-      const offset = hours ? hour : Number(interval[3] ?? minute);
-      const times: Array<number> = [];
-      for (let n = offset % step; n < period; n += step) {
-        times.push(n);
-      }
-      return hours
-        ? `${Number(interval[3] ?? minute)} ${times.join(",")} * * *`
-        : `${times.join(",")} * * * *`;
+    // Cron restarts the minute field hourly and the hour field daily.
+    if (step === 0 || period % step !== 0) {
+      throw new Error(
+        hours
+          ? "Hour intervals must divide 24 evenly to repeat across midnight"
+          : "Minute intervals must divide 60 evenly to repeat across hours",
+      );
     }
+    const offset = hours ? hour : Number(interval[3] ?? minute);
+    const times: Array<number> = [];
+    for (let n = offset % step; n < period; n += step) {
+      times.push(n);
+    }
+    return hours
+      ? `${Number(interval[3] ?? minute)} ${times.join(",")} * * *`
+      : `${times.join(",")} * * * *`;
   }
   throw new Error("Unsupported monitor schedule text");
 }

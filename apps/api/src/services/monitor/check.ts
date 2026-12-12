@@ -6,13 +6,12 @@ import type { Document } from "../../controllers/v2/types";
 import { addScrapeJob, waitForJob } from "../queue-jobs";
 import { nuqPool } from "../worker/nuq";
 import { WebhookEvent } from "../webhook";
-import { scrapePlan } from "./definition";
+import { monitorTimeout, scrapePlan } from "./definition";
 import type { Definition } from "./definition";
 import { computeDiff } from "./diff";
 import { emptySummary, transaction } from "./store";
-import type { Monitor } from "./store";
+import type { Run } from "./store";
 
-type Run = Monitor & { check_id: string; lease_id: string };
 type Target = Definition["targets"][number];
 
 const judgment = z.object({
@@ -164,7 +163,7 @@ async function savePage(run: Run, target: Target, url: string) {
     if (!saved.rowCount) {
       return false;
     }
-    if (run.definition.webhook?.events.includes(WebhookEvent.MONITOR_PAGE)) {
+    if (run.webhook?.events.includes(WebhookEvent.MONITOR_PAGE)) {
       await db.query(
         "INSERT INTO nuq.monitor_deliveries(check_id,page_id) VALUES ($1,$2)",
         [run.check_id, id],
@@ -176,6 +175,10 @@ async function savePage(run: Run, target: Target, url: string) {
 
 export async function executeCheck(run: Run) {
   for (const target of run.definition.targets) {
+    // Previously saved targets may predate the monitor timeout limit.
+    const timeout = monitorTimeout.parse(
+      target.scrapeOptions?.timeout ?? 60_000,
+    );
     for (const url of target.urls) {
       // Recover after a restart by resuming from the first unrecorded page.
       const {
@@ -184,19 +187,17 @@ export async function executeCheck(run: Run) {
         `UPDATE nuq.monitor_checks SET lease_until=now()+interval '2 minutes'+$5::int*interval '1 millisecond'
          WHERE id=$1 AND lease_id=$2
          RETURNING EXISTS(SELECT 1 FROM nuq.monitor_pages WHERE check_id=$1 AND target_id=$3 AND md5(url)=md5($4) AND url=$4) AS done`,
-        [
-          run.check_id,
-          run.lease_id,
-          target.id,
-          url,
-          target.scrapeOptions?.timeout ?? 60_000,
-        ],
+        [run.check_id, run.lease_id, target.id, url, timeout],
       );
       if (!state || (!state.done && !(await savePage(run, target, url)))) {
         return;
       }
     }
   }
+  await finishCheck(run);
+}
+
+export async function finishCheck(run: Run, failure?: "failed") {
   await transaction(async db => {
     const { rows } = await db.query<{ status: Page["status"]; count: number }>(
       "SELECT result->>'status' AS status, count(*)::int AS count FROM nuq.monitor_pages WHERE check_id=$1 GROUP BY 1",
@@ -207,11 +208,13 @@ export async function executeCheck(run: Run) {
       summary[status] = count;
       summary.totalPages += count;
     }
-    const status = !summary.error
-      ? "completed"
-      : summary.error === summary.totalPages
-        ? "failed"
-        : "partial";
+    const status =
+      failure ??
+      (!summary.error
+        ? "completed"
+        : summary.error === summary.totalPages
+          ? "failed"
+          : "partial");
     const saved = await db.query(
       `UPDATE nuq.monitor_checks SET summary=$3,status=$4,updated_at=now(),finished_at=now(),lease_id=NULL,lease_until=NULL
        WHERE id=$1 AND lease_id=$2`,
@@ -225,11 +228,7 @@ export async function executeCheck(run: Run) {
        WHERE id=$1 AND current_check_id=$2`,
       [run.id, run.check_id, summary],
     );
-    if (
-      run.definition.webhook?.events.includes(
-        WebhookEvent.MONITOR_CHECK_COMPLETED,
-      )
-    ) {
+    if (run.webhook?.events.includes(WebhookEvent.MONITOR_CHECK_COMPLETED)) {
       await db.query(
         "INSERT INTO nuq.monitor_deliveries(check_id) VALUES ($1)",
         [run.check_id],

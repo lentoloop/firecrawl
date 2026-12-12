@@ -48,24 +48,30 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
     teamId: "local",
   };
   const schedule = { cron: "*/5 * * * *", timezone: "UTC" };
-  const events: Array<unknown> = [];
+  const events: Array<{ id: string; type: string; path: string }> = [];
   let url: string;
   let headline = "Initial headline";
   let visits = 0;
+  let pageGate = Promise.resolve();
   const server = createServer((req, res) => {
-    if (req.url === "/hook" && req.method === "POST") {
+    if (
+      req.method === "POST" &&
+      ["/hook", "/original", "/replacement"].includes(req.url ?? "")
+    ) {
       let body = "";
       req.on("data", (chunk: Buffer) => {
         body += chunk.toString();
       });
       req.on("end", () => {
-        events.push(JSON.parse(body));
+        events.push({ ...JSON.parse(body), path: req.url });
         res.writeHead(204).end();
       });
     } else if (req.url === "/page") {
       visits++;
-      res.writeHead(200, { "Content-Type": "text/html" });
-      res.end(`<html><body><main><h1>${headline}</h1></main></body></html>`);
+      void pageGate.then(() => {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<html><body><main><h1>${headline}</h1></main></body></html>`);
+      });
     } else {
       res.writeHead(404).end();
     }
@@ -107,6 +113,210 @@ describeIf(TEST_SELF_HOST)("self-hosted page monitors", () => {
       expect(response.body.error).toContain("5 minutes");
     }
   });
+
+  const scrapeTarget = (timeout: number) => ({
+    type: "scrape" as const,
+    urls: [url + "/page"],
+    scrapeOptions: { timeout },
+  });
+
+  async function expectDeliveries(
+    checkId: string,
+    path: string,
+    version: string,
+    types = ["monitor.page", "monitor.check.completed"],
+  ) {
+    const received = () => events.filter(event => event.id === checkId);
+    await expect
+      .poll(received, { timeout: scrapeTimeout })
+      .toHaveLength(types.length);
+    expect(
+      received()
+        .map(event => event.type)
+        .sort(),
+    ).toEqual([...types].sort());
+    for (const event of received()) {
+      expect(event.path).toBe(path);
+      expect(event).toMatchObject({ metadata: { version } });
+    }
+  }
+
+  it.each([
+    ["create", 2_592_000_000],
+    ["update", 2_592_000_000],
+    ["create", 300_001],
+  ] as const)("rejects %s with a %i ms timeout", async (action, timeout) => {
+    const targets = [scrapeTarget(timeout)];
+    const created = await monitorCreateRaw(
+      {
+        name: "timeout limit",
+        schedule,
+        targets: action === "create" ? targets : [scrapeTarget(300_000)],
+      },
+      identity,
+    );
+    const id = created.body.data?.id;
+    try {
+      if (action === "update") {
+        expect(created.statusCode).toBe(200);
+      }
+      const response =
+        action === "create"
+          ? created
+          : await monitorPatchRaw(id, { targets }, identity);
+      expect(response.statusCode).toBe(400);
+      expect(response.body).toMatchObject({
+        success: false,
+        code: "BAD_REQUEST",
+        details: [{ path: ["targets", 0, "scrapeOptions", "timeout"] }],
+      });
+      if (id) {
+        expect(
+          (await monitorGetRaw(id, identity)).body.data.targets,
+        ).toMatchObject([scrapeTarget(300_000)]);
+      }
+    } finally {
+      if (id) {
+        await monitorDeleteRaw(id, identity);
+      }
+    }
+  });
+
+  it.skipIf(!process.env.NUQ_DATABASE_URL)(
+    "fails a legacy 2592000000 ms check and releases the monitor for a new run",
+    async () => {
+      const targets = [scrapeTarget(scrapeTimeout)];
+      const created = await monitorCreateRaw(
+        { name: "legacy timeout", schedule, targets },
+        identity,
+      );
+      expect(created.statusCode).toBe(200);
+      const id = created.body.data.id;
+      const status = async (checkId: string) => {
+        const response = await monitorCheckRaw(id, checkId, identity);
+        return checkSchema.parse(response.body.data).status;
+      };
+      const db = new Client({ connectionString: process.env.NUQ_DATABASE_URL });
+      try {
+        await db.connect();
+        // Simulate a definition persisted before timeout validation was added.
+        await db.query(
+          `UPDATE nuq.monitors SET definition=jsonb_set(definition,
+            '{targets,0,scrapeOptions,timeout}', '2592000000') WHERE id=$1`,
+          [id],
+        );
+        const before = visits;
+        const check = await monitorRunRaw(id, identity);
+        const checkId = check.body.id;
+        await expect
+          .poll(() => status(checkId), { timeout: 10_000 })
+          .toBe("failed");
+        expect(visits).toBe(before);
+        expect(
+          (await monitorGetRaw(id, identity)).body.data.currentCheckId,
+        ).toBeNull();
+        const { rows } = await db.query(
+          "SELECT lease_id,lease_until,finished_at FROM nuq.monitor_checks WHERE id=$1",
+          [checkId],
+        );
+        expect(rows[0]).toEqual({
+          lease_id: null,
+          lease_until: null,
+          finished_at: expect.any(Date),
+        });
+        expect(
+          (await monitorPatchRaw(id, { targets }, identity)).statusCode,
+        ).toBe(200);
+        const next = await monitorRunRaw(id, identity);
+        expect(next.body.data.status).toBe("queued");
+        await expect
+          .poll(() => status(next.body.id), { timeout: scrapeTimeout })
+          .toBe("completed");
+      } finally {
+        await db.end();
+        await monitorDeleteRaw(id, identity);
+      }
+    },
+    2 * scrapeTimeout,
+  );
+
+  it.each([
+    "every 40 minutes starting at :00",
+    "every 7 minutes starting at :00",
+    "every 7 minutes starting at :05",
+    "every 5 hours",
+  ])("explains why cron cannot evenly repeat %s", async text => {
+    const response = await monitorCreateRaw(
+      {
+        name: "uneven",
+        schedule: { text },
+        targets: [scrapeTarget(scrapeTimeout)],
+      },
+      identity,
+    );
+    if (response.body.data?.id) {
+      await monitorDeleteRaw(response.body.data.id, identity);
+    }
+    expect(response.statusCode).toBe(400);
+    expect(response.body).toMatchObject({
+      success: false,
+      code: "BAD_REQUEST",
+      error: expect.stringMatching(/divide (60|24) evenly/),
+    });
+  });
+
+  it.each([
+    { subscriptions: "both events", events: undefined },
+    { subscriptions: "completion only", events: ["monitor.check.completed"] },
+  ])(
+    "keeps the original webhook in flight when PATCH requests $subscriptions",
+    async ({ events: replacementEvents }) => {
+      const created = await monitorCreateRaw(
+        {
+          name: "webhook snapshot",
+          schedule,
+          targets: [scrapeTarget(scrapeTimeout)],
+          webhook: { url: url + "/original", metadata: { version: "first" } },
+        },
+        identity,
+      );
+      const id = created.body.data.id;
+      let resume!: () => void;
+      pageGate = new Promise(resolve => {
+        resume = resolve;
+      });
+      try {
+        const before = visits;
+        const check = await monitorRunRaw(id, identity);
+        const checkId = check.body.id;
+        await expect
+          .poll(() => visits, { timeout: scrapeTimeout })
+          .toBeGreaterThan(before);
+        const webhook = {
+          url: url + "/replacement",
+          events: replacementEvents,
+          metadata: { version: "second" },
+        };
+        const patched = await monitorPatchRaw(id, { webhook }, identity);
+        expect(patched.statusCode).toBe(200);
+        expect(patched.body.data.currentCheckId).toBe(checkId);
+        resume();
+        await expectDeliveries(checkId, "/original", "first");
+        const next = await monitorRunRaw(id, identity);
+        await expectDeliveries(
+          next.body.id,
+          "/replacement",
+          "second",
+          replacementEvents,
+        );
+      } finally {
+        resume();
+        pageGate = Promise.resolve();
+        await monitorDeleteRaw(id, identity);
+      }
+    },
+    3 * scrapeTimeout,
+  );
 
   it("normalizes text schedules, lists, reads, pauses and deletes monitors", async () => {
     const created = await monitorCreateRaw(

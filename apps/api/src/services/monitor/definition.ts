@@ -24,7 +24,10 @@ const trackingFormat = z
     "JSON change tracking requires a schema or prompt",
   );
 
+export const monitorTimeout = z.int().min(1000).max(300_000);
+
 const rawOptions = z.looseObject({
+  timeout: monitorTimeout.optional(),
   maxAge: z.number().int().nonnegative().optional(),
   formats: z.array(z.union([z.string(), jsonObjectSchema])).optional(),
 });
