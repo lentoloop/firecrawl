@@ -386,11 +386,6 @@ const scrapePage = async (
   };
 };
 
-// Lets the API confirm stealth support before it sends a stealth scrape.
-app.get('/capabilities', (_req: Request, res: Response) => {
-  res.json({ stealth: stealthEnabled() });
-});
-
 app.get('/health', async (req: Request, res: Response) => {
   try {
     if (!browser) {
@@ -416,7 +411,9 @@ app.get('/health', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/scrape', async (req: Request, res: Response) => {
+// The API sends stealth scrapes to /scrape/stealth. A service without that
+// route answers 404 instead of scraping the target directly.
+app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => {
   const {
     url,
     wait_after_load = 0,
@@ -424,8 +421,9 @@ app.post('/scrape', async (req: Request, res: Response) => {
     headers,
     check_selector,
     skip_tls_verification = false,
-    stealth = false,
+    stealth: requestedStealth = false,
   }: UrlModel = req.body;
+  const stealth = requestedStealth || req.path === '/scrape/stealth';
 
   console.log(`================= Scrape Request =================`);
   console.log(`URL: ${url}`);

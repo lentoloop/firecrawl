@@ -22,31 +22,37 @@ function meta(proxy: "stealth" | "basic") {
   } as any;
 }
 
-describe("scrapeURLWithPlaywright stealth support check", () => {
+describe("scrapeURLWithPlaywright stealth routing", () => {
   beforeEach(() => {
     robustFetch.mockReset();
-    vi.unstubAllGlobals();
   });
 
-  it("rejects stealth before scraping when the service lacks /capabilities", async () => {
-    // An older service answers 404 and would ignore the stealth field.
-    config.PLAYWRIGHT_MICROSERVICE_URL = "http://old-service.test/scrape";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("Not Found", { status: 404 })),
+  it("sends stealth scrapes to the stealth route", async () => {
+    robustFetch.mockResolvedValue({
+      content: "<p>ok</p>",
+      pageStatusCode: 200,
+      proxyUsed: "stealth",
+    });
+    const result = await scrapeURLWithPlaywright(meta("stealth"));
+    expect(robustFetch.mock.calls[0][0].url).toBe(
+      "http://playwright.test/scrape/stealth",
+    );
+    expect(result.proxyUsed).toBe("stealth");
+  });
+
+  it("rejects stealth when the service has no stealth route", async () => {
+    // An older service answers 404 for the route and never navigates.
+    robustFetch.mockRejectedValue(
+      new Error("Request sent failure status", {
+        cause: { response: { status: 404, body: "Cannot POST" } },
+      }),
     );
     await expect(scrapeURLWithPlaywright(meta("stealth"))).rejects.toThrow(
       ProxySelectionError,
     );
-    expect(robustFetch).not.toHaveBeenCalled();
   });
 
   it("rejects a stealth scrape the service reports as basic", async () => {
-    config.PLAYWRIGHT_MICROSERVICE_URL = "http://new-service.test/scrape";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => Response.json({ stealth: true })),
-    );
     robustFetch.mockResolvedValue({
       content: "<p>ok</p>",
       pageStatusCode: 200,
@@ -57,16 +63,15 @@ describe("scrapeURLWithPlaywright stealth support check", () => {
     );
   });
 
-  it("does not check capabilities for basic scrapes", async () => {
-    config.PLAYWRIGHT_MICROSERVICE_URL = "http://basic-service.test/scrape";
-    const fetchSpy = vi.fn();
-    vi.stubGlobal("fetch", fetchSpy);
+  it("keeps basic scrapes on the original route", async () => {
     robustFetch.mockResolvedValue({
       content: "<p>ok</p>",
       pageStatusCode: 200,
     });
     const result = await scrapeURLWithPlaywright(meta("basic"));
+    expect(robustFetch.mock.calls[0][0].url).toBe(
+      "http://playwright.test/scrape",
+    );
     expect(result.proxyUsed).toBe("basic");
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

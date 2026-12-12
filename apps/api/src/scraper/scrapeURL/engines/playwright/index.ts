@@ -9,32 +9,19 @@ import { getInnerJson } from "@mendable/firecrawl-rs";
 const STEALTH_DISABLED_ON_SERVICE =
   "Stealth mode is not enabled on the Playwright service. Set STEALTH_MODE=true on the Playwright service and make sure it runs a version with stealth support.";
 
-let capabilityCache: { url: string; stealth: boolean; at: number } | undefined;
+// Stealth scrapes use their own route. An older Playwright service has no
+// such route and answers 404 without navigating, so it can never reach the
+// target directly while ignoring the stealth request.
+function stealthRouteFor(microserviceUrl: string) {
+  const url = new URL(microserviceUrl);
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/stealth";
+  return url.toString();
+}
 
-// An older Playwright service ignores the stealth field and would scrape
-// directly, so confirm support before any request reaches the target.
-async function serviceSupportsStealth(microserviceUrl: string) {
-  const now = Date.now();
-  if (
-    capabilityCache?.url === microserviceUrl &&
-    now - capabilityCache.at < 30_000
-  ) {
-    return capabilityCache.stealth;
-  }
-  let stealth = false;
-  try {
-    const res = await fetch(new URL("/capabilities", microserviceUrl), {
-      signal: AbortSignal.timeout(3_000),
-    });
-    if (res.ok) {
-      const body = (await res.json()) as { stealth?: unknown };
-      stealth = body.stealth === true;
-    }
-  } catch {
-    stealth = false;
-  }
-  capabilityCache = { url: microserviceUrl, stealth, at: now };
-  return stealth;
+function isNotFound(error: unknown) {
+  const cause = (error as { cause?: { response?: { status?: unknown } } })
+    ?.cause;
+  return cause?.response?.status === 404;
 }
 
 export async function scrapeURLWithPlaywright(
@@ -55,39 +42,45 @@ export async function scrapeURLWithPlaywright(
   if (!microserviceUrl) {
     throw new Error("PLAYWRIGHT_MICROSERVICE_URL is not configured");
   }
-  if (stealth && !(await serviceSupportsStealth(microserviceUrl))) {
-    throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
+  let response;
+  try {
+    response = await robustFetch({
+      url: stealth ? stealthRouteFor(microserviceUrl) : microserviceUrl,
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: {
+        url: meta.rewrittenUrl ?? meta.url,
+        wait_after_load: meta.options.waitFor,
+        timeout: meta.abort.scrapeTimeout(),
+        headers: meta.options.headers,
+        skip_tls_verification: meta.options.skipTlsVerification,
+        stealth,
+      },
+      method: "POST",
+      logger: meta.logger.child("scrapeURLWithPlaywright/robustFetch"),
+      schema: z.object({
+        content: z.string(),
+        pageStatusCode: z.number(),
+        pageError: z.string().optional(),
+        proxyError: z
+          .enum(["connection_failed", "stealth_disabled"])
+          .optional(),
+        // Optional: older playwright-service builds don't send it.
+        proxyUsed: z.enum(["basic", "stealth"]).optional(),
+        contentType: z.string().optional(),
+        // Optional: older playwright-service builds don't send it.
+        url: z.string().optional(),
+      }),
+      mock: meta.mock,
+      abort: meta.abort.asSignal(),
+    });
+  } catch (error) {
+    if (stealth && isNotFound(error)) {
+      throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
+    }
+    throw error;
   }
-
-  const response = await robustFetch({
-    url: microserviceUrl,
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: {
-      url: meta.rewrittenUrl ?? meta.url,
-      wait_after_load: meta.options.waitFor,
-      timeout: meta.abort.scrapeTimeout(),
-      headers: meta.options.headers,
-      skip_tls_verification: meta.options.skipTlsVerification,
-      stealth,
-    },
-    method: "POST",
-    logger: meta.logger.child("scrapeURLWithPlaywright/robustFetch"),
-    schema: z.object({
-      content: z.string(),
-      pageStatusCode: z.number(),
-      pageError: z.string().optional(),
-      proxyError: z.enum(["connection_failed", "stealth_disabled"]).optional(),
-      // Optional: older playwright-service builds don't send it.
-      proxyUsed: z.enum(["basic", "stealth"]).optional(),
-      contentType: z.string().optional(),
-      // Optional: older playwright-service builds don't send it.
-      url: z.string().optional(),
-    }),
-    mock: meta.mock,
-    abort: meta.abort.asSignal(),
-  });
 
   if (response.proxyError === "stealth_disabled") {
     throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
