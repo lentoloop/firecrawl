@@ -118,7 +118,7 @@ Caller code never runs in the server process.
 
 When upgrading Interact, deploy the API before or together with
 `playwright-service-ts`. Upgrading the service alone causes an older API to
-return HTTP 503 for code-mode Interact requests.
+return HTTP 503 for both code and prompt Interact requests.
 
 For `prompt`, configure OpenAI (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`)
 or Ollama (`OLLAMA_BASE_URL`) with a structured-output model (`MODEL_NAME`).
