@@ -14,6 +14,13 @@ import type { Run } from "./store";
 
 type Target = Definition["targets"][number];
 
+const SUMMARY_URL_LIMIT = 200;
+const SUMMARY_REASON_LIMIT = 200;
+
+function truncateSummaryField(value: string, limit: number) {
+  return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
+}
+
 const judgment = z.object({
   meaningful: z.boolean(),
   confidence: z.enum(["high", "medium", "low"]),
@@ -233,7 +240,15 @@ export async function finishCheck(run: Run, failure?: string) {
         [run.check_id],
       );
       const failed = status === "partial" ? `${summary.error} of` : "All";
-      error = `${failed} ${summary.totalPages} page(s) failed. First error (${page?.url ?? "unknown URL"}): ${page?.error ?? "unknown error"}`;
+      const url = truncateSummaryField(
+        page?.url ?? "unknown URL",
+        SUMMARY_URL_LIMIT,
+      );
+      const reason = truncateSummaryField(
+        page?.error ?? "unknown error",
+        SUMMARY_REASON_LIMIT,
+      );
+      error = `${failed} ${summary.totalPages} page(s) failed. First error (${url}): ${reason}`;
     }
     const saved = await db.query(
       `UPDATE nuq.monitor_checks SET summary=$3,status=$4,error=$5,updated_at=now(),finished_at=now(),lease_id=NULL,lease_until=NULL
