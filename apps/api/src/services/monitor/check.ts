@@ -18,7 +18,15 @@ const SUMMARY_URL_LIMIT = 200;
 const SUMMARY_REASON_LIMIT = 200;
 
 function truncateSummaryField(value: string, limit: number) {
-  return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
+  if (value.length <= limit) {
+    return value;
+  }
+  let end = limit - 1;
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end--;
+  }
+  return value.slice(0, end) + "…";
 }
 
 const judgment = z.object({
