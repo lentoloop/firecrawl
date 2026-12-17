@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { config } from "../../../../config";
+import { hasFormatOfType } from "../../../../lib/format-utils";
 import type { EngineScrapeResult } from "..";
 import type { Meta } from "../..";
 import { robustFetch } from "../../lib/fetch";
@@ -37,6 +38,7 @@ export async function scrapeURLWithPlaywright(
         meta.options.formats,
       ),
       skip_tls_verification: meta.options.skipTlsVerification,
+      screenshot: hasFormatOfType(meta.options.formats, "screenshot"),
     },
     method: "POST",
     logger: meta.logger.child("scrapeURLWithPlaywright/robustFetch"),
@@ -46,6 +48,7 @@ export async function scrapeURLWithPlaywright(
       pageError: z.string().optional(),
       contentType: z.string().optional(),
       etag: z.string().optional(),
+      screenshot: z.string().min(1).optional(),
       // Optional: older playwright-service builds don't send it.
       url: z.string().optional(),
     }),
@@ -74,7 +77,7 @@ export async function scrapeURLWithPlaywright(
     error: response.pageError,
     contentType: response.contentType,
     etag: response.etag?.trim() || undefined,
-
+    screenshot: response.screenshot,
     proxyUsed: "basic",
   };
 }

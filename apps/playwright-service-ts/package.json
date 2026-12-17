@@ -9,6 +9,9 @@
     "dev": "tsx api.ts",
     "test": "node --import tsx --test --test-force-exit helpers/*.spec.ts"
   },
+  "knip": {
+    "entry": ["helpers/*.spec.ts"]
+  },
   "keywords": [],
   "author": "Jeff Pereira",
   "license": "ISC",

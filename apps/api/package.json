@@ -115,6 +115,7 @@
     "@types/tough-cookie": "^4.0.5",
     "domhandler": "^5.0.3",
     "husky": "^9.1.7",
+    "jpeg-js": "^0.4.4",
     "knip": "^6.56.0",
     "lint-staged": "^16.4.0",
     "oxfmt": "^0.80.0",
