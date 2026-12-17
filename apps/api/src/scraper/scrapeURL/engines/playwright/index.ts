@@ -81,6 +81,10 @@ export async function scrapeURLWithPlaywright(
     typeof meta.options.waitFor === "number" ? meta.options.waitFor : 0;
   const checkSelector =
     typeof meta.options.waitFor === "string" ? meta.options.waitFor : undefined;
+  const negotiatedHeaders = withMarkdownNegotiationHeaders(
+    meta.options.headers,
+    meta.options.formats,
+  );
 
   let response;
   try {
@@ -100,10 +104,13 @@ export async function scrapeURLWithPlaywright(
           (meta.options.actions?.length
             ? playwrightMaxReasonableTime(meta)
             : undefined),
-        headers: withMarkdownNegotiationHeaders(
-          meta.options.headers,
-          meta.options.formats,
-        ),
+        headers: meta.options.headers,
+        // Apply the generated Accept to the navigation only. Caller-supplied
+        // headers still go through the regular header handling.
+        navigation_accept:
+          negotiatedHeaders?.Accept !== meta.options.headers?.Accept
+            ? negotiatedHeaders?.Accept
+            : undefined,
         skip_tls_verification: meta.options.skipTlsVerification,
         screenshot: hasFormatOfType(meta.options.formats, "screenshot"),
         location: meta.options.location,

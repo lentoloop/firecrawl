@@ -222,6 +222,7 @@ interface UrlModel {
   wait_after_load?: number;
   timeout?: number;
   headers?: { [key: string]: string };
+  navigation_accept?: string;
   check_selector?: string;
   skip_tls_verification?: boolean;
   screenshot?: ScreenshotOptions;
@@ -251,6 +252,7 @@ const createContext = async (
   options: BrowserContextOptions = {},
   proxyPort = ssrfProxyPort,
   stealth = false,
+  navigationAccept?: string,
 ): Promise<{
   context: BrowserContext;
   securityState: ContextSecurityState;
@@ -281,6 +283,7 @@ const createContext = async (
     );
   }
 
+  let pendingNavigationAccept = navigationAccept;
   // Intercept all requests to avoid loading ads
   await newContext.route(
     '**/*',
@@ -308,9 +311,23 @@ const createContext = async (
       // Chromium's locale override replaces Accept-Language with the first
       // tag. Restore the full preference list when sending the request.
       const language = options.extraHTTPHeaders?.['Accept-Language'];
+      const headerOverrides: Record<string, string> = {};
       if (language && (stealth || language !== options.locale)) {
+        headerOverrides['accept-language'] = language;
+      }
+      // Chromium supplies its own navigation Accept. Override it on the
+      // first main-frame request so resources keep their browser defaults.
+      if (
+        pendingNavigationAccept &&
+        request.isNavigationRequest() &&
+        !request.frame().parentFrame()
+      ) {
+        headerOverrides.accept = pendingNavigationAccept;
+        pendingNavigationAccept = undefined;
+      }
+      if (Object.keys(headerOverrides).length > 0) {
         return route.continue({
-          headers: { ...request.headers(), 'accept-language': language },
+          headers: { ...request.headers(), ...headerOverrides },
         });
       }
       return route.continue();
@@ -545,6 +562,7 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
     wait_after_load = 0,
     timeout = 15000,
     headers,
+    navigation_accept,
     location,
     mobile = false,
     check_selector,
@@ -664,6 +682,7 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       },
       stealthUpstream ? await ssrfProxyPortFor(stealthUpstream) : proxy.port,
       stealth,
+      navigation_accept,
     );
     requestContext = contextBundle.context;
     if (res.destroyed) return;
