@@ -33,7 +33,11 @@ import type {
   EngineFeatureName,
   EngineName,
 } from "../../../service/engines";
-import { coreEngineFeatures, coreEngineSpecs } from "./metadata";
+import {
+  coreEngineFeatures,
+  coreEngineFeaturesFor,
+  coreEngineSpecs,
+} from "./metadata";
 import type { CoreEngineName } from "./metadata";
 import { scrapeHooks, toScrapeMeta } from "../hooks";
 
@@ -137,7 +141,7 @@ export const coreEngines: ReadonlyArray<RegisteredEngine> = coreEngineSpecs.map(
     const engine: MutableRegisteredEngine = {
       name: spec.name,
       quality: spec.quality,
-      features: spec.features,
+      features: coreEngineFeaturesFor(spec),
       enabled: runtime.enabled,
       scrape: runtime.scrape,
       maxReasonableTime: runtime.maxReasonableTime,
@@ -582,7 +586,13 @@ export async function scrapeURLWithEngine(
   });
 
   const featureFlags = new Set(meta.featureFlags);
-  if (hasFeature(registered.features, "stealthProxy") && !registered.cache) {
+  // Playwright switches to stealth per request, so it must see whether the
+  // request actually asked for it.
+  if (
+    hasFeature(registered.features, "stealthProxy") &&
+    !registered.cache &&
+    engine !== "playwright"
+  ) {
     featureFlags.add("stealthProxy");
   }
 

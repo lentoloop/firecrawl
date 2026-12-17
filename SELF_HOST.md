@@ -107,6 +107,42 @@ actions. It keeps classic script behavior for direct declarations such as
 destructuring, such as `const {await} = obj`, can run in the wrong mode and
 fail. Rename that binding.
 
+## Check the scrape proxy
+
+The v2 API accepts `proxy: "basic"`, `"auto"`, `"stealth"` and `"enhanced"`
+(an alias for `stealth`). `metadata.proxyUsed` reports `basic` or `stealth`.
+A value of `basic` describes the engine's proxy mode. It does not tell you
+whether a forward proxy is configured.
+
+Compose passes `PROXY_SERVER`, `PROXY_USERNAME`, and `PROXY_PASSWORD` to both
+the API and Playwright. If Playwright cannot reach the configured proxy, the
+API can return `SCRAPE_PROXY_SELECTION_ERROR`. Check that the proxy hostname
+resolves and the port is reachable from the Playwright container. Keep proxy
+credentials out of scrape requests and logs.
+
+## Stealth mode (opt-in)
+
+Stealth mode is off by default. To turn it on, set `PLAYWRIGHT_STEALTH=true`
+on the API and `STEALTH_MODE=true` on the Playwright service. Stealth scrapes
+then run in a separate browser with the open-source
+`puppeteer-extra-plugin-stealth` evasions, and rotate through the proxies in
+`STEALTH_PROXY_SERVERS` (comma-separated, for example
+`http://user:pass@proxy-1:8000,http://proxy-2:8000`). Without that list, they
+use `PROXY_SERVER` or a direct connection.
+
+If `STEALTH_PROXY_SERVERS` contains an invalid proxy URL, the Playwright
+service logs a warning and ignores the list when stealth mode is off.
+With `STEALTH_MODE=true`, the service stops at startup until you correct
+or remove the invalid entry.
+
+- `proxy: "stealth"` always uses stealth mode. If stealth is not enabled, the
+  API returns `SCRAPE_PROXY_SELECTION_ERROR`.
+- `proxy: "auto"` starts with a basic scrape. After an HTTP 401, 403 or 429 it
+  retries once in stealth mode when stealth is enabled.
+
+You are responsible for following each target site's terms of service and
+robots.txt. Stealth mode does not solve CAPTCHAs or bypass logins or paywalls.
+
 ## Before production
 
 - **If the API will leave a trusted network,** add a complete authentication

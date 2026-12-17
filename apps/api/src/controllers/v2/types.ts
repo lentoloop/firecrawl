@@ -957,7 +957,7 @@ const scrapeOptionFields = z.strictObject({
   fastMode: z.boolean().prefault(false),
   useMock: z.string().optional(),
   blockAds: z.boolean().prefault(true),
-  proxy: z.enum(["basic", "auto"]).prefault("auto"),
+  proxy: z.enum(["basic", "enhanced", "stealth", "auto"]).prefault("auto"),
   checkPromptInjection: z.boolean().prefault(false),
 });
 

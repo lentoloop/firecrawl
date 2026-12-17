@@ -1,0 +1,356 @@
+import { createServer, type Server } from "node:http";
+import { config } from "../../../config";
+import {
+  HAS_FIRE_ENGINE,
+  HAS_PLAYWRIGHT,
+  HAS_PROXY,
+  TEST_SELF_HOST,
+  describeIf,
+  testIf,
+} from "../lib";
+import { type Identity, idmux, scrape, scrapeRaw, scrapeTimeout } from "./lib";
+
+const STEALTH = !!config.PLAYWRIGHT_STEALTH;
+// For the failure run, start Playwright with STEALTH_PROXY_SERVERS pointing at
+// a closed loopback port and set TEST_UNREACHABLE_STEALTH_PROXY=true.
+const UNREACHABLE = process.env.TEST_UNREACHABLE_STEALTH_PROXY === "true";
+// For the proxy-auth run, point STEALTH_PROXY_SERVERS at
+// http://127.0.0.1:<port> and set TEST_AUTH_FAILING_STEALTH_PROXY_PORT=<port>.
+// The test serves a proxy there that rejects every request with 407.
+const AUTH_PROXY_PORT = Number(
+  process.env.TEST_AUTH_FAILING_STEALTH_PROXY_PORT ?? 0,
+);
+// For the mismatch run, set PLAYWRIGHT_STEALTH=true on the API only and
+// TEST_STEALTH_SERVICE_DISABLED=true.
+const SERVICE_OFF = process.env.TEST_STEALTH_SERVICE_DISABLED === "true";
+const NORMAL = !UNREACHABLE && !AUTH_PROXY_PORT && !SERVICE_OFF;
+const LOCAL = process.env.ALLOW_LOCAL_WEBHOOKS === "true" && !HAS_PROXY;
+
+const BOT_CHECK = `<main><h1 id="verdict">pending</h1></main>
+<script>
+  const signals = [
+    navigator.webdriver === true,
+    /HeadlessChrome/.test(navigator.userAgent),
+    navigator.plugins.length === 0,
+    typeof window.chrome === "undefined",
+  ];
+  document.getElementById("verdict").textContent =
+    signals.some(Boolean) ? "verdict-bot" : "verdict-human";
+</script>`;
+
+describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
+  "Self-hosted stealth proxy mode",
+  () => {
+    let identity: Identity;
+    let server: Server | undefined;
+    let authProxy: Server | undefined;
+    let baseUrl: string;
+    const gateHits = new Map<string, number>();
+
+    beforeAll(async () => {
+      identity = await idmux({ name: "v2-scrape-stealth" });
+      if (AUTH_PROXY_PORT) {
+        const proxy = createServer((_req, res) => {
+          res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="test"' });
+          res.end();
+        });
+        proxy.on("connect", (_req, socket) => {
+          socket.end(
+            'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="test"\r\nContent-Length: 0\r\n\r\n',
+          );
+        });
+        authProxy = proxy;
+        await new Promise<void>((resolve, reject) => {
+          proxy.once("error", reject);
+          proxy.listen(AUTH_PROXY_PORT, "127.0.0.1", resolve);
+        });
+      }
+      if (!LOCAL) return;
+      const fixture = createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://fixture");
+        res.setHeader("Content-Type", "text/html");
+        if (url.pathname === "/lang") {
+          // Serves a different page for the caller's own language.
+          res.end(
+            req.headers["accept-language"] === "de-DE,de;q=0.8,en;q=0.4"
+              ? "<h1>german-edition</h1>"
+              : "<h1>default-edition</h1>",
+          );
+          return;
+        }
+        if (url.pathname === "/ua") {
+          // Serves a different page for the caller's own client identifier.
+          res.end(
+            req.headers["user-agent"] === "FixtureClient/1.0"
+              ? "<h1>fixture-client-edition</h1>"
+              : "<h1>default-edition</h1>",
+          );
+          return;
+        }
+        if (url.pathname === "/count") {
+          // Counts every visit that reaches the target directly.
+          const id = url.searchParams.get("id") ?? "";
+          gateHits.set(id, (gateHits.get(id) ?? 0) + 1);
+          res.end("<h1>counted</h1>");
+          return;
+        }
+        if (url.pathname === "/gate") {
+          // Blocks the first visit for each id, like a rate-limited site.
+          const id = url.searchParams.get("id") ?? "";
+          const hits = (gateHits.get(id) ?? 0) + 1;
+          gateHits.set(id, hits);
+          if (hits === 1) {
+            res.statusCode = 403;
+            res.end("<h1>Access denied</h1>");
+            return;
+          }
+          res.end(
+            url.searchParams.has("render")
+              ? '<h1 id="g">gate-static</h1><script>document.getElementById("g").textContent="gate-rendered"</script>'
+              : "<h1>gate-open</h1>",
+          );
+          return;
+        }
+        res.end(BOT_CHECK);
+      });
+      server = fixture;
+      await new Promise<void>((resolve, reject) => {
+        fixture.once("error", reject);
+        fixture.listen(0, "127.0.0.1", resolve);
+      });
+      const address = fixture.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Failed to start stealth test page");
+      }
+      baseUrl = `http://127.0.0.1:${address.port}`;
+    });
+
+    afterAll(async () => {
+      if (server?.listening) await server[Symbol.asyncDispose]();
+      if (authProxy?.listening) await authProxy[Symbol.asyncDispose]();
+    });
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "passes headless checks with proxy stealth and reports it",
+      async () => {
+        const doc = await scrape(
+          { url: `${baseUrl}/check`, proxy: "stealth", waitFor: 50 },
+          identity,
+        );
+        expect(doc.markdown).toContain("verdict-human");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+        expect(doc.warning ?? "").not.toMatch(/stealthProxy/);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps an explicit User-Agent in the stealth browser",
+      async () => {
+        const doc = await scrape(
+          {
+            url: `${baseUrl}/ua`,
+            proxy: "stealth",
+            headers: { "User-Agent": "FixtureClient/1.0" },
+          },
+          identity,
+        );
+        expect(doc.markdown).toContain("fixture-client-edition");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps an explicit Accept-Language in the stealth browser",
+      async () => {
+        const doc = await scrape(
+          {
+            url: `${baseUrl}/lang`,
+            proxy: "stealth",
+            headers: { "accept-language": "de-DE,de;q=0.8,en;q=0.4" },
+          },
+          identity,
+        );
+        expect(doc.markdown).toContain("german-edition");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps the basic browser for proxy basic",
+      async () => {
+        const doc = await scrape(
+          { url: `${baseUrl}/check`, proxy: "basic", waitFor: 50 },
+          identity,
+        );
+        expect(doc.markdown).toContain("verdict-bot");
+        expect(doc.metadata.proxyUsed).toBe("basic");
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "retries a blocked auto scrape in stealth mode",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: `${baseUrl}/gate?id=${id}`, proxy: "auto" },
+          identity,
+        );
+        expect(doc.markdown).toContain("gate-open");
+        expect(doc.metadata.statusCode).toBe(200);
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+        expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "retries a blocked fast-mode auto scrape once in the stealth browser",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: `${baseUrl}/gate?id=${id}`, proxy: "auto", fastMode: true },
+          identity,
+        );
+        expect(doc.markdown).toContain("gate-open");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+        expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(!STEALTH && LOCAL)(
+      "keeps fast mode on a blocked auto retry when stealth is not enabled",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          {
+            url: `${baseUrl}/gate?id=${id}&render=1`,
+            proxy: "auto",
+            fastMode: true,
+          },
+          identity,
+        );
+        // fetch returns the static markup; a browser would run the script.
+        expect(doc.markdown).toContain("gate-static");
+        expect(doc.markdown).not.toContain("gate-rendered");
+        expect(doc.metadata.proxyUsed).toBe("basic");
+        expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && UNREACHABLE)(
+      "fails a stealth scrape when the stealth proxy is unreachable",
+      async () => {
+        const started = Date.now();
+        const res = await scrapeRaw(
+          // Chromium sends loopback targets directly, so use a public host.
+          // The dead proxy fails first; nothing reaches example.com.
+          {
+            url: "http://example.com/",
+            proxy: "stealth",
+            timeout: scrapeTimeout,
+          },
+          identity,
+        );
+        expect(res.statusCode).toBe(500);
+        expect(res.body).toMatchObject({
+          success: false,
+          code: "SCRAPE_PROXY_SELECTION_ERROR",
+          error: expect.stringMatching(/connect.*proxy/i),
+        });
+        expect(Date.now() - started).toBeLessThan(scrapeTimeout);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(LOCAL && (!STEALTH || UNREACHABLE))(
+      "never contacts the target directly for explicit stealth",
+      async () => {
+        for (const proxy of ["stealth", "enhanced"] as const) {
+          for (const fastMode of [false, true]) {
+            if (STEALTH && !fastMode) continue; // Chromium sends loopback directly.
+            const id = crypto.randomUUID();
+            const res = await scrapeRaw(
+              {
+                url: `${baseUrl}/count?id=${id}`,
+                proxy,
+                fastMode,
+                timeout: scrapeTimeout,
+              },
+              identity,
+            );
+            expect(res.statusCode).toBe(500);
+            expect(res.body).toMatchObject({
+              success: false,
+              code: "SCRAPE_PROXY_SELECTION_ERROR",
+            });
+            expect(gateHits.get(id) ?? 0).toBe(0);
+          }
+        }
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && AUTH_PROXY_PORT > 0)(
+      "fails a stealth scrape when the stealth proxy rejects credentials",
+      async () => {
+        const res = await scrapeRaw(
+          {
+            url: "http://example.com/",
+            proxy: "stealth",
+            timeout: scrapeTimeout,
+          },
+          identity,
+        );
+        expect(res.statusCode).toBe(500);
+        expect(res.body).toMatchObject({
+          success: false,
+          code: "SCRAPE_PROXY_SELECTION_ERROR",
+          error: expect.stringMatching(/connect.*proxy/i),
+        });
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && SERVICE_OFF)(
+      "reports a proxy selection error when only the API enables stealth",
+      async () => {
+        for (const waitFor of [undefined, 50]) {
+          const res = await scrapeRaw(
+            { url: "http://example.com/", proxy: "stealth", waitFor },
+            identity,
+          );
+          expect(res.statusCode).toBe(500);
+          expect(res.body).toMatchObject({
+            success: false,
+            code: "SCRAPE_PROXY_SELECTION_ERROR",
+            error: expect.stringMatching(/STEALTH_MODE=true/),
+          });
+        }
+      },
+      scrapeTimeout,
+    );
+
+    testIf(!STEALTH)(
+      "rejects proxy stealth when the server has not enabled it",
+      async () => {
+        const res = await scrapeRaw(
+          { url: "https://example.com/", proxy: "stealth" },
+          identity,
+        );
+        expect(res.statusCode).toBe(500);
+        expect(res.body).toMatchObject({
+          success: false,
+          code: "SCRAPE_PROXY_SELECTION_ERROR",
+          error: expect.stringMatching(/PLAYWRIGHT_STEALTH=true/),
+        });
+      },
+      scrapeTimeout,
+    );
+  },
+);

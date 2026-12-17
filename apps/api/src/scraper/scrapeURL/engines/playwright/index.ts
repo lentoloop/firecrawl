@@ -4,7 +4,7 @@ import { calculateTotalWaitTime } from "../../../../controllers/v2/types";
 import { hasFormatOfType } from "../../../../lib/format-utils";
 import type { EngineScrapeResult } from "..";
 import type { Meta } from "../..";
-import { ActionError } from "../../error";
+import { ActionError, ProxySelectionError } from "../../error";
 import { robustFetch } from "../../lib/fetch";
 import { getInnerJson } from "@mendable/firecrawl-rs";
 import {
@@ -12,9 +12,13 @@ import {
   withMarkdownNegotiationHeaders,
 } from "../../lib/markdownOptions";
 
+const proxyUsed = z.enum(["basic", "stealth"]).optional();
+
 const playwrightResponse = z.union([
-  z.object({ actionError: z.string() }),
+  z.object({ actionError: z.string(), proxyUsed }),
   z.object({
+    proxyUsed,
+    proxyError: z.enum(["connection_failed", "stealth_disabled"]).optional(),
     content: z.string(),
     pageStatusCode: z.number(),
     pageError: z.string().optional(),
@@ -36,48 +40,100 @@ const playwrightResponse = z.union([
   }),
 ]);
 
+const STEALTH_DISABLED_ON_SERVICE =
+  "Stealth mode is not enabled on the Playwright service. Set STEALTH_MODE=true on the Playwright service and make sure it runs a version with stealth support.";
+
+// Stealth scrapes use their own route. An older Playwright service has no
+// such route and answers 404 without navigating, so it can never reach the
+// target directly while ignoring the stealth request.
+function stealthRouteFor(microserviceUrl: string) {
+  const url = new URL(microserviceUrl);
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/stealth";
+  return url.toString();
+}
+
+function isNotFound(error: unknown) {
+  const cause = (error as { cause?: { response?: { status?: unknown } } })
+    ?.cause;
+  return cause?.response?.status === 404;
+}
+
 export async function scrapeURLWithPlaywright(
   meta: Meta,
 ): Promise<EngineScrapeResult> {
+  const explicitStealth =
+    meta.options.proxy === "stealth" || meta.options.proxy === "enhanced";
+  if (explicitStealth && !config.PLAYWRIGHT_STEALTH) {
+    throw new ProxySelectionError(
+      "Stealth proxy mode is not enabled on this server. Set PLAYWRIGHT_STEALTH=true on the API and STEALTH_MODE=true on the Playwright service, or use proxy basic or auto.",
+    );
+  }
+  // An auto retry asks for stealth too; without it the retry stays basic.
+  const stealth =
+    config.PLAYWRIGHT_STEALTH && meta.featureFlags.has("stealthProxy");
+
   const microserviceUrl = config.PLAYWRIGHT_MICROSERVICE_URL;
   if (!microserviceUrl) {
     throw new Error("PLAYWRIGHT_MICROSERVICE_URL is not configured");
   }
-
   const waitAfterLoad =
     typeof meta.options.waitFor === "number" ? meta.options.waitFor : 0;
   const checkSelector =
     typeof meta.options.waitFor === "string" ? meta.options.waitFor : undefined;
 
-  const response = await robustFetch({
-    url: microserviceUrl,
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: {
-      url: meta.rewrittenUrl ?? meta.url,
-      actions: meta.options.actions,
-      wait_after_load: waitAfterLoad,
-      check_selector: checkSelector,
-      // The service's default 15s deadline can be shorter than a valid wait.
-      timeout:
-        meta.abort.scrapeTimeout() ??
-        (meta.options.actions?.length
-          ? playwrightMaxReasonableTime(meta)
-          : undefined),
-      headers: withMarkdownNegotiationHeaders(
-        meta.options.headers,
-        meta.options.formats,
-      ),
-      skip_tls_verification: meta.options.skipTlsVerification,
-      screenshot: hasFormatOfType(meta.options.formats, "screenshot"),
-    },
-    method: "POST",
-    logger: meta.logger.child("scrapeURLWithPlaywright/robustFetch"),
-    schema: playwrightResponse,
-    mock: meta.mock,
-    abort: meta.abort.asSignal(),
-  });
+  let response;
+  try {
+    response = await robustFetch({
+      url: stealth ? stealthRouteFor(microserviceUrl) : microserviceUrl,
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: {
+        url: meta.rewrittenUrl ?? meta.url,
+        actions: meta.options.actions,
+        wait_after_load: waitAfterLoad,
+        check_selector: checkSelector,
+        // The service's default 15s deadline can be shorter than a valid wait.
+        timeout:
+          meta.abort.scrapeTimeout() ??
+          (meta.options.actions?.length
+            ? playwrightMaxReasonableTime(meta)
+            : undefined),
+        headers: withMarkdownNegotiationHeaders(
+          meta.options.headers,
+          meta.options.formats,
+        ),
+        skip_tls_verification: meta.options.skipTlsVerification,
+        screenshot: hasFormatOfType(meta.options.formats, "screenshot"),
+        stealth,
+      },
+      method: "POST",
+      logger: meta.logger.child("scrapeURLWithPlaywright/robustFetch"),
+      schema: playwrightResponse,
+      mock: meta.mock,
+      abort: meta.abort.asSignal(),
+    });
+  } catch (error) {
+    if (stealth && isNotFound(error)) {
+      throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
+    }
+    throw error;
+  }
+
+  if ("proxyError" in response) {
+    if (response.proxyError === "stealth_disabled") {
+      throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
+    }
+    if (response.proxyError === "connection_failed") {
+      throw new ProxySelectionError(
+        "Could not connect through the configured proxy.",
+      );
+    }
+  }
+
+  if (stealth && response.proxyUsed !== "stealth") {
+    throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
+  }
 
   if ("actionError" in response) {
     throw new ActionError(response.actionError);
@@ -115,7 +171,7 @@ export async function scrapeURLWithPlaywright(
     contentType: response.contentType,
     etag: response.etag?.trim() || undefined,
     screenshot: response.screenshot,
-    proxyUsed: "basic",
+    proxyUsed: response.proxyUsed ?? "basic",
   };
 }
 
