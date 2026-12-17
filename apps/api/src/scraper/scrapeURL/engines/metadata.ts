@@ -69,6 +69,8 @@ const coreEngineSpecsList = [
       waitForSelector: true,
       screenshot: true,
       "screenshot@fullScreen": true,
+      location: true,
+      mobile: true,
       skipTlsVerification: true,
     },
     method: "scrapeURLWithPlaywright",

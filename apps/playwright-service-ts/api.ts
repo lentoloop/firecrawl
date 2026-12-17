@@ -5,7 +5,9 @@ import {
   chromium,
   Browser,
   BrowserContext,
+  type BrowserContextOptions,
   type CDPSession,
+  devices,
   Route,
   Request as PlaywrightRequest,
   Page,
@@ -18,6 +20,11 @@ import {
   BrowserActionError,
   runActions,
 } from './helpers/actions';
+import {
+  resolveLocation,
+  selectProxy,
+  type ScrapeLocation,
+} from './helpers/location';
 import { Server } from 'proxy-chain';
 import { mountSessions } from './helpers/sessions';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
@@ -81,14 +88,16 @@ const assertSafeTargetUrl = async (urlString: string): Promise<void> => {
   }
 };
 
-const buildUpstreamProxyUrl = (): string | undefined => {
-  if (!PROXY_SERVER) return undefined;
-  const server = PROXY_SERVER.includes('://')
-    ? PROXY_SERVER
-    : `http://${PROXY_SERVER}`;
+const buildUpstreamProxyUrl = (
+  address: string | null,
+  username?: string | null,
+  password?: string | null,
+): string | undefined => {
+  if (!address) return undefined;
+  const server = address.includes('://') ? address : `http://${address}`;
   const url = new URL(server);
-  if (PROXY_USERNAME) url.username = PROXY_USERNAME;
-  if (PROXY_PASSWORD) url.password = PROXY_PASSWORD;
+  if (username) url.username = username;
+  if (password) url.password = password;
   return url.toString();
 };
 
@@ -122,6 +131,7 @@ const startSSRFProxy = async (upstreamProxyUrl?: string): Promise<number> => {
 };
 
 let ssrfProxyPort: number;
+const countryProxyPorts = new Map<string, number>();
 
 // Stealth requests rotate through operator-supplied proxies. Each upstream
 // gets its own local SSRF-guarding proxy, started on first use.
@@ -228,6 +238,8 @@ const validScreenshotOptions = (options: ScreenshotOptions): boolean => {
 interface UrlModel {
   url: string;
   actions?: BrowserAction[];
+  location?: ScrapeLocation;
+  mobile?: boolean;
   wait_after_load?: number;
   timeout?: number;
   headers?: { [key: string]: string };
@@ -257,39 +269,29 @@ const initializeBrowser = async () => {
 };
 
 const createContext = async (
-  skipTlsVerification: boolean = false,
-  userAgentOverride?: string,
-  stealth = false,
+  options: BrowserContextOptions = {},
   proxyPort = ssrfProxyPort,
-  viewport = { width: 1280, height: 800 },
+  stealth = false,
 ): Promise<{
   context: BrowserContext;
   securityState: ContextSecurityState;
 }> => {
-  // In stealth mode the plugin keeps the browser's own user agent consistent
-  // with its other properties, so only an explicit override replaces it.
-  const userAgent = stealth
-    ? userAgentOverride
-    : userAgentOverride || new UserAgent().toString();
   const securityState: ContextSecurityState = {
     blockedNavigationRequestUrl: null,
-  };
-
-  const contextOptions: any = {
-    userAgent,
-    viewport,
-    ignoreHTTPSErrors: skipTlsVerification,
-    serviceWorkers: 'block',
-  };
-
-  contextOptions.proxy = {
-    server: `http://127.0.0.1:${proxyPort}`,
   };
 
   const contextBrowser = stealth
     ? await getStealthBrowser(BROWSER_LAUNCH_OPTIONS)
     : browser;
-  const newContext = await contextBrowser.newContext(contextOptions);
+  const newContext = await contextBrowser.newContext({
+    viewport: { width: 1280, height: 800 },
+    ...options,
+    userAgent:
+      options.userAgent ||
+      (stealth ? undefined : new UserAgent({ deviceCategory: 'desktop' }).toString()),
+    serviceWorkers: 'block',
+    proxy: { server: `http://127.0.0.1:${proxyPort}` },
+  });
 
   if (BLOCK_MEDIA) {
     await newContext.route(
@@ -323,6 +325,14 @@ const createContext = async (
       if (AD_SERVING_DOMAINS.some((domain) => hostname.includes(domain))) {
         console.log(hostname);
         return route.abort();
+      }
+      // Chromium's locale override replaces Accept-Language with the first
+      // tag. Restore the full preference list when sending the request.
+      const language = options.extraHTTPHeaders?.['Accept-Language'];
+      if (language && language !== options.locale) {
+        return route.continue({
+          headers: { ...request.headers(), 'accept-language': language },
+        });
       }
       return route.continue();
     },
@@ -556,6 +566,8 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
     wait_after_load = 0,
     timeout = 15000,
     headers,
+    location,
+    mobile = false,
     check_selector,
     skip_tls_verification = false,
     screenshot,
@@ -610,6 +622,26 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
     throw error;
   }
 
+  const { country, options } = resolveLocation(location);
+  if (location && !country) {
+    return res.status(400).json({
+      error:
+        'Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.',
+    });
+  }
+  const proxy = selectProxy(country, countryProxyPorts, PROXY_SERVER);
+  const warning =
+    country && proxy.metadata.proxySelection !== 'country'
+      ? `Browser location emulated without a country proxy. The egress IP may be outside ${country}.`
+      : undefined;
+  const { stealthUpstream, usesUpstreamProxy } =
+    proxy.port === undefined
+      ? selectRequestProxy(PROXY_SERVER, stealth ? stealthProxies : undefined)
+      : { stealthUpstream: undefined, usesUpstreamProxy: true };
+  const proxyMetadata = stealthUpstream
+    ? { proxySelection: 'stealth' }
+    : proxy.metadata;
+
   if (!browser) {
     await initializeBrowser();
   }
@@ -628,27 +660,28 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
 
   try {
     if (res.destroyed) return;
-    // Extract user-agent from request headers (case-insensitive) so it can
-    // be applied at the context level.  Playwright ignores user-agent in
-    // setExtraHTTPHeaders when the context already defines one (#2802).
-    const userAgentOverride = headers
-      ? Object.entries(headers).find(
-          ([k]) => k.toLowerCase() === 'user-agent',
-        )?.[1]
-      : undefined;
+    const getHeader = (name: string) =>
+      Object.entries(headers ?? {}).find(
+        ([key]) => key.toLowerCase() === name,
+      )?.[1];
+    // Apply explicit headers over the device and location defaults. Playwright
+    // ignores a page-level user agent if the context already sets one (#2802).
+    const userAgentOverride = getHeader('user-agent');
+    const languageOverride = getHeader('accept-language');
+    if (languageOverride && options.extraHTTPHeaders) {
+      options.extraHTTPHeaders['Accept-Language'] = languageOverride;
+    }
 
-    const { stealthUpstream, usesUpstreamProxy } = selectRequestProxy(
-      PROXY_SERVER,
-      stealth ? stealthProxies : undefined,
-    );
     const contextBundle = await createContext(
-      skip_tls_verification,
-      userAgentOverride,
+      {
+        ...options,
+        ...(mobile === true && devices['Pixel 7']),
+        ...(screenshot?.viewport && { viewport: screenshot.viewport }),
+        ...(userAgentOverride && { userAgent: userAgentOverride }),
+        ignoreHTTPSErrors: skip_tls_verification,
+      },
+      stealthUpstream ? await ssrfProxyPortFor(stealthUpstream) : proxy.port,
       stealth,
-      stealthUpstream
-        ? await ssrfProxyPortFor(stealthUpstream)
-        : ssrfProxyPort,
-      screenshot?.viewport,
     );
     requestContext = contextBundle.context;
     if (res.destroyed) return;
@@ -664,9 +697,7 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       // land on the login page. Seed the cookie jar instead so Chromium re-sends
       // it on every request, including redirects — matching what a raw HTTP
       // client does.
-      const cookieHeader = Object.entries(headers).find(
-        ([k]) => k.toLowerCase() === 'cookie',
-      )?.[1];
+      const cookieHeader = getHeader('cookie');
       if (cookieHeader) {
         // Scope cookies to the registrable domain (e.g. ".example.com"), not
         // host-only. Authenticated pages often 302 across sibling subdomains
@@ -798,6 +829,8 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       ...(result.etag && { etag: result.etag }),
       screenshot: screenshotUrl,
       proxyUsed,
+      warning,
+      ...proxyMetadata,
       ...(pageError && { pageError }),
     });
   } catch (error) {
@@ -818,12 +851,14 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
         content: '',
         pageStatusCode: 403,
         pageError: error.message,
+        ...proxyMetadata,
       });
     }
     console.error('Scrape error:', error);
-    res
-      .status(500)
-      .json({ error: 'An error occurred while fetching the page.' });
+    res.status(500).json({
+      error: 'An error occurred while fetching the page.',
+      ...proxyMetadata,
+    });
   } finally {
     res.off('close', closeContext);
     // Closing fails if the browser disconnected; always release the permit.
@@ -836,7 +871,20 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
 });
 
 const start = async () => {
-  ssrfProxyPort = await startSSRFProxy(buildUpstreamProxyUrl());
+  ssrfProxyPort = await startSSRFProxy(
+    buildUpstreamProxyUrl(PROXY_SERVER, PROXY_USERNAME, PROXY_PASSWORD),
+  );
+  // Keep every upstream behind the same target checks. Separate listeners
+  // let concurrent contexts select a country without mutating shared state.
+  for (const [name, address] of Object.entries(process.env)) {
+    const country = /^PROXY_SERVER_([A-Z]{2})$/.exec(name)?.[1];
+    if (country && address) {
+      countryProxyPorts.set(
+        country,
+        await startSSRFProxy(buildUpstreamProxyUrl(address)),
+      );
+    }
+  }
   await initializeBrowser();
   app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
