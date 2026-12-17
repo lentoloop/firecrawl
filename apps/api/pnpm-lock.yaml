@@ -136,6 +136,12 @@ importers:
       cors:
         specifier: ^2.8.6
         version: 2.8.6
+      cron-parser:
+        specifier: 4.9.0
+        version: 4.9.0
+      diff:
+        specifier: ^8.0.3
+        version: 8.0.4
       dotenv:
         specifier: ^16.6.1
         version: 16.6.1
@@ -184,6 +190,9 @@ importers:
       ollama-ai-provider-v2:
         specifier: ^4.1.0
         version: 4.1.0(ai@7.1.5(zod@4.6.7))(zod@4.6.7)
+      parse-diff:
+        specifier: 0.11.1
+        version: 0.11.1
       pdf-parse:
         specifier: ^1.1.4
         version: 1.1.4
@@ -2552,6 +2561,10 @@ packages:
   dezalgo@1.0.4:
     resolution: {integrity: sha512-rXSP0bf+5n0Qonsb+SVVfNfIsimO4HEtmnIpPHY8Q1UCzKlQrDMfdobr8nJOOsRgWCyMRqeSBQzmWUMq7zvVig==}
 
+  diff@8.0.4:
+    resolution: {integrity: sha512-DPi0FmjiSU5EvQV0++GFDOJ9ASQUVFh5kD+OzOnYdi7n3Wpm9hWWGfB/O2blfHcMVTL5WkQXSnRiK9makhrcnw==}
+    engines: {node: '>=0.3.1'}
+
   dom-serializer@2.0.0:
     resolution: {integrity: sha512-wIkAryiqt/nV5EQKqQpo3SToSOV9J0DnbJqwK7Wv/Trc92zIAYZ4FlMu+JPFW1DfGFt81ZTCGgDEabffXeLyJg==}
 
@@ -3253,6 +3266,9 @@ packages:
 
   package-manager-detector@1.9.0:
     resolution: {integrity: sha512-zAMfbta9nPA8AKkA4WdmNAT8R8s6Dk0/xwPsqNnRidMFcLo1YkLuPDTgs2f64XdzS8vbLNnoJ+uUIkgbz7oRHA==}
+
+  parse-diff@0.11.1:
+    resolution: {integrity: sha512-Oq4j8LAOPOcssanQkIjxosjATBIEJhCxMCxPhMu+Ci4wdNmAEdx0O+a7gzbR2PyKXgKPvRLIN5g224+dJAsKHA==}
 
   parse-standard-args@0.3.0:
     resolution: {integrity: sha512-SH663jox6V7vxSZgroZJw9DgvSbcNHWOnjHjgvsPyj0/+OIbFraNJyDQbA+ATaAUIi0OGAmV27bIGUgcAEM41g==}
@@ -5670,6 +5686,8 @@ snapshots:
       asap: 2.0.6
       wrappy: 1.0.2
 
+  diff@8.0.4: {}
+
   dom-serializer@2.0.0:
     dependencies:
       domelementtype: 2.3.0
@@ -6450,6 +6468,8 @@ snapshots:
       '@oxlint/binding-win32-x64-msvc': 1.98.0
 
   package-manager-detector@1.9.0: {}
+
+  parse-diff@0.11.1: {}
 
   parse-standard-args@0.3.0:
     dependencies:

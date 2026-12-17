@@ -69,6 +69,7 @@ import {
   UnsupportedSiteError,
 } from "../../lib/error";
 import { serializeThrownError } from "../../lib/error-serde";
+import { nuqPool } from "./nuq";
 import type { NuQJob } from "./nuq";
 import type {
   JobCrawlerOptions,
@@ -1950,6 +1951,18 @@ async function processJobWithTracing(
             throw result.error;
           }
         } else {
+          // A backlogged scrape can outlive a deletion, a timeout or a recovered
+          // check. Confirm ownership immediately before starting network work.
+          const monitor = job.data.monitoring;
+          if (monitor?.leaseId) {
+            const active = await nuqPool.query(
+              "SELECT 1 FROM nuq.monitor_checks WHERE id=$1 AND lease_id=$2 AND status='running'",
+              [monitor.checkId, monitor.leaseId],
+            );
+            if (!active.rowCount) {
+              return null;
+            }
+          }
           let result: ProcessJobResult;
           try {
             result = await processJob({
