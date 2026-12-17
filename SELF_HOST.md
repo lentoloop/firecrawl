@@ -99,6 +99,14 @@ Follow-up turns, chat, webhooks, Alexandria, and zero data retention are
 unsupported. The prompt, schema, and scraped content go to the configured
 model provider.
 
+## Browser action scripts
+
+The Playwright service supports top-level `await` in `executeJavascript`
+actions. It keeps classic script behavior for direct declarations such as
+`const await = 40; await + 2;`. A script that binds `await` through
+destructuring, such as `const {await} = obj`, can run in the wrong mode and
+fail. Rename that binding.
+
 ## Before production
 
 - **If the API will leave a trusted network,** add a complete authentication

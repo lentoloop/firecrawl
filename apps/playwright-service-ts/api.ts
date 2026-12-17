@@ -5,6 +5,7 @@ import {
   chromium,
   Browser,
   BrowserContext,
+  type CDPSession,
   Route,
   Request as PlaywrightRequest,
   Page,
@@ -12,6 +13,11 @@ import {
 import dotenv from 'dotenv';
 import UserAgent from 'user-agents';
 import { getError } from './helpers/get_error';
+import {
+  type BrowserAction,
+  BrowserActionError,
+  runActions,
+} from './helpers/actions';
 import { Server } from 'proxy-chain';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
 
@@ -195,6 +201,7 @@ const validScreenshotOptions = (options: ScreenshotOptions): boolean => {
 
 interface UrlModel {
   url: string;
+  actions?: BrowserAction[];
   wait_after_load?: number;
   timeout?: number;
   headers?: { [key: string]: string };
@@ -301,6 +308,69 @@ const isValidUrl = (urlString: string): boolean => {
   }
 };
 
+async function trackDocuments(session: CDPSession) {
+  const responses = new Map<
+    string,
+    {
+      frameId: string;
+      requestId: string;
+      status: number;
+      headers: Record<string, string>;
+      url: string;
+    }
+  >();
+  session.on(
+    'Network.responseReceived',
+    ({ type, frameId, loaderId, requestId, response }) => {
+      if (type !== 'Document' || !frameId || !loaderId) return;
+      responses.set(loaderId, {
+        frameId,
+        requestId,
+        status: response.status,
+        headers: response.headers,
+        url: response.url,
+      });
+    },
+  );
+  await session.send('Network.enable');
+
+  // Only the committed root frame selects a response. Fragment/history changes
+  // keep its loader ID, even if a 204, download or aborted load intervened.
+  return async () => {
+    const {
+      frameTree: { frame },
+    } = await session.send('Page.getFrameTree');
+    const response = responses.get(frame.loaderId);
+    return !frame.unreachableUrl && response?.frameId === frame.id
+      ? response
+      : undefined;
+  };
+}
+
+async function captureText(
+  page: Page,
+  session: CDPSession,
+  requestId: string,
+  hasActions: boolean,
+) {
+  const { body, base64Encoded } = await session.send('Network.getResponseBody', {
+    requestId,
+  });
+  const raw = base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+  if (!hasActions) return raw;
+
+  // Chromium's HTML viewer normalizes line endings. Preserve the response
+  // verbatim unless actions changed the displayed text.
+  const text = await page.evaluate(() => {
+    if (!document.body) return '';
+    // textContent drops <br>, which innerText edits insert for newlines.
+    const body = document.body.cloneNode(true) as HTMLElement;
+    body.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    return body.textContent ?? '';
+  });
+  return text === raw.replace(/\r\n?/g, '\n') ? raw : text;
+}
+
 const scrapePage = async (
   page: Page,
   url: string,
@@ -309,13 +379,16 @@ const scrapePage = async (
   timeout: number,
   checkSelector: string | undefined,
   securityState: ContextSecurityState,
+  actions: BrowserAction[] | undefined,
+  deadline: number,
 ) => {
   console.log(
     `Navigating to ${url} with waitUntil: ${waitUntil} and timeout: ${timeout}ms`,
   );
-  let response;
+  const session = await page.context().newCDPSession(page);
+  const currentDocument = await trackDocuments(session);
   try {
-    response = await page.goto(url, { waitUntil, timeout });
+    await page.goto(url, { waitUntil, timeout });
   } catch (error) {
     if (securityState.blockedNavigationRequestUrl) {
       throw new InsecureConnectionError(
@@ -338,44 +411,42 @@ const scrapePage = async (
     }
   }
 
-  let headers = null,
-    content = await page.content(),
-    landedUrl = page.url();
-  let ct: string | undefined = undefined;
-  let etag: string | undefined = undefined;
-  if (response) {
-    headers = await response.allHeaders();
-    ct = Object.entries(headers).find(
-      ([key]) => key.toLowerCase() === 'content-type',
-    )?.[1];
-    const mediaType = ct?.split(';')[0]?.trim().toLowerCase();
-    const rawEtag = Object.entries(headers).find(
-      ([key]) => key.toLowerCase() === 'etag',
-    )?.[1];
-    const trimmedEtag = rawEtag?.trim();
-    if (trimmedEtag) {
-      etag = trimmedEtag;
-    }
-    if (
-      mediaType === 'application/json' ||
-      mediaType === 'text/plain' ||
-      mediaType === 'text/markdown' ||
-      mediaType === 'text/x-markdown'
-    ) {
-      content = (await response.body()).toString('utf8'); // TODO: determine real encoding
-      landedUrl = response.url();
-    }
+  const actionResults = actions?.length
+    ? await runActions(page, session, actions, deadline)
+    : undefined;
+
+  const response = await currentDocument();
+  const headers = response?.headers ?? null;
+  const headerEntries = Object.entries(headers ?? {});
+  const contentType = headerEntries.find(
+    ([key]) => key.toLowerCase() === 'content-type',
+  )?.[1];
+  const etag = headerEntries.find(
+    ([key]) => key.toLowerCase() === 'etag',
+  )?.[1].trim() || undefined;
+  const mimeType = contentType?.split(';', 1)[0].trim().toLowerCase();
+  const isTextResponse =
+    mimeType === 'text/plain' || mimeType === 'application/json' ||
+    mimeType === 'text/markdown' || mimeType === 'text/x-markdown';
+  let content: string;
+  let landedUrl = page.url();
+  if (response && isTextResponse) {
+    content = await captureText(page, session, response.requestId, !!actionResults);
+    if (!actionResults) landedUrl = response.url;
+  } else {
+    content = await page.content();
+  }
+  if ((await currentDocument()) !== response) {
+    throw new Error('Document changed during capture');
   }
 
   return {
     content,
-    // Where the returned content came from: page.url() for rendered HTML
-    // (covers HTTP 3xx and client-side redirects), response.url() for raw
-    // JSON/text bodies, which come from the page.goto response.
+    actions: actionResults,
     url: landedUrl,
-    status: response ? response.status() : null,
+    status: response?.status ?? null,
     headers,
-    contentType: ct,
+    contentType,
     etag,
   };
 };
@@ -408,6 +479,7 @@ app.get('/health', async (req: Request, res: Response) => {
 app.post('/scrape', async (req: Request, res: Response) => {
   const {
     url,
+    actions,
     wait_after_load = 0,
     timeout = 15000,
     headers,
@@ -415,6 +487,8 @@ app.post('/scrape', async (req: Request, res: Response) => {
     skip_tls_verification = false,
     screenshot,
   }: UrlModel = req.body;
+  // Reserve time to deliver a structured action error before the API aborts.
+  const deadline = Date.now() + timeout - 500;
 
   console.log(`================= Scrape Request =================`);
   console.log(`URL: ${url}`);
@@ -572,6 +646,8 @@ app.post('/scrape', async (req: Request, res: Response) => {
       timeout,
       check_selector,
       securityState,
+      actions,
+      deadline,
     );
     const pageError =
       result.status !== 200 ? getError(result.status) : undefined;
@@ -600,6 +676,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
 
     res.json({
       content: result.content,
+      actions: result.actions,
       pageStatusCode: result.status,
       contentType: result.contentType,
       url: result.url,
@@ -609,6 +686,9 @@ app.post('/scrape', async (req: Request, res: Response) => {
     });
   } catch (error) {
     if (res.destroyed) return;
+    if (error instanceof BrowserActionError) {
+      return res.json({ actionError: error.message });
+    }
     if (error instanceof InsecureConnectionError) {
       return res.json({
         content: '',
