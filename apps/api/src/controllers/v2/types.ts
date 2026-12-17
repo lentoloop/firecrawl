@@ -843,6 +843,28 @@ const waitForSchema = z
 
 const includeFramesSchema = z.union([z.literal("auto"), z.boolean()]);
 
+export const agentRequestSchema = z
+  .strictObject({
+    prompt: z.string().trim().min(1).max(10_000),
+    urls: z.array(URL).max(100).optional(),
+    schema: z.record(z.string(), jsonValueSchema).optional(),
+    maxCredits: z.number().positive().optional(),
+    strictConstrainToURLs: z.boolean().optional(),
+    model: z.enum(["spark-2", "spark-1-mini", "spark-1-pro"]).optional(),
+    effort: z.enum(["low", "medium", "high"]).optional(),
+    location: countryLocationSchema.optional(),
+    safe: z.boolean().optional(),
+    mode: z.literal("extract").optional(),
+    zeroDataRetention: z.literal(false).optional(),
+    integration: integrationSchema.optional(),
+    origin: z.string().optional(),
+  })
+  .refine(body => !body.strictConstrainToURLs || !!body.urls?.length, {
+    message: "strictConstrainToURLs requires at least one URL",
+  });
+
+export type AgentRequest = z.infer<typeof agentRequestSchema>;
+
 const scrapeOptionFields = z.strictObject({
   formats: z
     .preprocess(

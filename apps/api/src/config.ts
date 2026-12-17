@@ -161,6 +161,14 @@ const configSchema = z.object({
   // AI/ML
   MODEL_NAME: z.string().optional(),
   OLLAMA_BASE_URL: z.string().optional(),
+  AGENT_MAX_STEPS: z.coerce.number().int().min(1).max(100).default(12),
+  AGENT_MAX_PAGES: z.coerce.number().int().min(1).max(50).default(6),
+  AGENT_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .min(1000)
+    .max(3_600_000)
+    .default(120_000),
 
   // Testing
   TEST_API_KEY: z.string().optional(),

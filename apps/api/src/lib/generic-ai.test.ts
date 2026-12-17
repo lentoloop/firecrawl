@@ -320,6 +320,33 @@ describe("coreLlmProviders and getModel", () => {
     }
   });
 
+  it("can call a keyless OpenAI-compatible base URL", async () => {
+    vi.stubEnv("OPENAI_API_KEY", undefined);
+    vi.stubEnv("OPENAI_BASE_URL", "http://localhost/v1");
+    const { getModel, cleanup } = await loadFresh();
+    const fetch = vi.fn(async () =>
+      Response.json({
+        id: "resp_local",
+        created_at: 1,
+        model: "local",
+        output: [],
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    try {
+      await getModel("local").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }],
+      });
+      expect(fetch).toHaveBeenCalledWith(
+        "http://localhost/v1/responses",
+        expect.anything(),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+      cleanup();
+    }
+  });
+
   it("uses chat completions for o3-mini on openai", async () => {
     vi.stubEnv("OPENAI_API_KEY", "test-key");
     const { getModel, cleanup } = await loadFresh();

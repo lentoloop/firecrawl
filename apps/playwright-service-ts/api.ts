@@ -1,4 +1,6 @@
 import express, { Request, Response } from 'express';
+import { Agent } from 'node:http';
+import type { Socket } from 'node:net';
 import {
   chromium,
   Browser,
@@ -76,13 +78,29 @@ const buildUpstreamProxyUrl = (): string | undefined => {
 };
 
 const startSSRFProxy = async (): Promise<number> => {
+  const prepare = ssrfPrepareRequest({
+    allowLocal: ALLOW_LOCAL_WEBHOOKS,
+    upstreamProxyUrl: buildUpstreamProxyUrl(),
+  });
+  const agents = new WeakMap<Socket, Agent>();
   const server = new Server({
     port: 0,
     host: '127.0.0.1',
-    prepareRequestFunction: ssrfPrepareRequest({
-      allowLocal: ALLOW_LOCAL_WEBHOOKS,
-      upstreamProxyUrl: buildUpstreamProxyUrl(),
-    }),
+    prepareRequestFunction: async options => {
+      const route = await prepare(options);
+      if (!options.isHttp) return route;
+
+      // A forwarded HTTP request can still be waiting for response headers
+      // when Chromium disconnects. Only close sockets owned by this client.
+      const { socket } = options.request;
+      if (socket.destroyed) throw new Error('Browser connection closed');
+      const existing = agents.get(socket);
+      if (existing) return { ...route, httpAgent: existing };
+      const httpAgent = new Agent({ keepAlive: true });
+      agents.set(socket, httpAgent);
+      socket.once('close', () => httpAgent.destroy());
+      return { ...route, httpAgent };
+    },
   });
   await server.listen();
   return server.port;
@@ -445,10 +463,17 @@ app.post('/scrape', async (req: Request, res: Response) => {
   await pageSemaphore.acquire();
 
   let requestContext: BrowserContext | null = null;
-  let securityState: ContextSecurityState | null = null;
-  let page: Page | null = null;
+  let closing: Promise<void> | undefined;
+  // Closing this request's context interrupts page.goto even during navigation.
+  const closeContext = () => {
+    closing ??= requestContext?.close().catch(error => {
+      console.error('Failed to close browser context:', error);
+    });
+    return closing;
+  };
 
   try {
+    if (res.destroyed) return;
     // Extract user-agent from request headers (case-insensitive) so it can
     // be applied at the context level.  Playwright ignores user-agent in
     // setExtraHTTPHeaders when the context already defines one (#2802).
@@ -464,8 +489,10 @@ app.post('/scrape', async (req: Request, res: Response) => {
       screenshot?.viewport,
     );
     requestContext = contextBundle.context;
-    securityState = contextBundle.securityState;
-    page = await requestContext.newPage();
+    if (res.destroyed) return;
+    res.once('close', closeContext);
+    const securityState = contextBundle.securityState;
+    const page = await requestContext.newPage();
 
     if (headers) {
       // A Cookie header passed through setExtraHTTPHeaders is sent on the first
@@ -581,6 +608,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
       ...(pageError && { pageError }),
     });
   } catch (error) {
+    if (res.destroyed) return;
     if (error instanceof InsecureConnectionError) {
       return res.json({
         content: '',
@@ -593,8 +621,8 @@ app.post('/scrape', async (req: Request, res: Response) => {
       .status(500)
       .json({ error: 'An error occurred while fetching the page.' });
   } finally {
-    if (page) await page.close();
-    if (requestContext) await requestContext.close();
+    res.off('close', closeContext);
+    await closeContext();
     pageSemaphore.release();
   }
 });

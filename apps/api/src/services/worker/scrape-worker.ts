@@ -48,6 +48,7 @@ import { hasFormatOfType } from "../../lib/format-utils";
 import { createWebhookSender, WebhookEvent } from "../webhook/index";
 import { startWebScraperPipeline } from "../../main/runWebScraper";
 import { crawlContext, jobContext } from "../../lib/request-context";
+import { processAgent } from "./agent";
 import { recordScrapeJobFinished } from "../../lib/job-metrics";
 import type {} from "../../lib/billing-state";
 import { service } from "../../service";
@@ -1930,7 +1931,19 @@ async function processJobWithTracing(
         job.id,
       );
       try {
-        if (job.data.mode === "kickoff") {
+        if (job.data.mode === "agent") {
+          await processAgent(
+            job.id,
+            job.data.request,
+            jobContext(job.data),
+            logger,
+            // Jobs queued by older API processes only have a relative timeout.
+            job.data.deadline ??
+              job.createdAt.getTime() +
+                (job.data.backlogTimeoutMs ?? config.AGENT_TIMEOUT_MS),
+          );
+          return null;
+        } else if (job.data.mode === "kickoff") {
           const result = await processKickoffJob({
             ...job,
             data: job.data,

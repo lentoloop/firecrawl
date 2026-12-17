@@ -10,6 +10,7 @@ interface SearchOptions {
   country?: string;
   location?: string;
   safe?: boolean;
+  signal?: AbortSignal;
   num_results: number;
   page?: number;
 }
@@ -67,6 +68,7 @@ export async function searxng_search(
     }
 
     const response = await axios.get<SearxngApiResponse>(finalUrl, {
+      signal: options.signal,
       headers: {
         "Content-Type": "application/json",
       },
@@ -114,6 +116,7 @@ export async function searxng_search(
         }
       : {};
   } catch (error: unknown) {
+    options.signal?.throwIfAborted();
     logger.error(`There was an error searching for content`, { error });
     return {};
   }
