@@ -19,14 +19,13 @@ import {
   runActions,
 } from './helpers/actions';
 import { Server } from 'proxy-chain';
+import { mountSessions } from './helpers/sessions';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
 
 dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 3003;
-
-app.use(express.json());
 
 const BLOCK_MEDIA =
   (process.env.BLOCK_MEDIA || 'False').toUpperCase() === 'TRUE';
@@ -451,6 +450,12 @@ const scrapePage = async (
   };
 };
 
+// Allow 100,000 Unicode characters, JSON escapes and session metadata.
+app.use('/interact', express.json({ limit: '1mb' }));
+const sessionStats = mountSessions(app, createContext, assertSafeTargetUrl);
+
+app.use(express.json());
+
 app.get('/health', async (req: Request, res: Response) => {
   try {
     if (!browser) {
@@ -464,6 +469,8 @@ app.get('/health', async (req: Request, res: Response) => {
 
     res.status(200).json({
       status: 'healthy',
+      ...sessionStats(),
+      browserContexts: browser.contexts().length,
       maxConcurrentPages: MAX_CONCURRENT_PAGES,
       activePages: MAX_CONCURRENT_PAGES - pageSemaphore.getAvailablePermits(),
     });

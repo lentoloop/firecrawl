@@ -9,6 +9,7 @@ import {
   agentStatusController,
   agentCancelController,
 } from "../controllers/v2/agent";
+import { interactController } from "../controllers/v2/interact";
 import { scrapeController } from "../controllers/v2/scrape";
 import {
   parseController,
@@ -38,6 +39,7 @@ import {
   authMiddleware as sharedAuthMiddleware,
   checkCreditsMiddleware,
   restrictedOptionsCountryCheck,
+  countryCheck,
   idempotencyMiddleware,
   requestTimingMiddleware,
   wrap,
@@ -244,6 +246,22 @@ v2Router.get(
   validateJobIdParam,
   wrap(scrapeStatusController),
 );
+
+v2Router
+  .route("/scrape/:jobId/interact")
+  .post(
+    authMiddleware(RateLimiterMode.Scrape),
+    countryCheck,
+    resolveRequestContext("scrape-interact"),
+    validateJobIdParam,
+    wrap(interactController),
+  )
+  .delete(
+    authMiddleware(RateLimiterMode.Scrape),
+    resolveRequestContext("scrape-interact"),
+    validateJobIdParam,
+    wrap(interactController),
+  );
 
 v2Router.post(
   "/batch/scrape",

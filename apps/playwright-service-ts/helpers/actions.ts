@@ -5,11 +5,12 @@ import { errors, type CDPSession, type Page } from 'playwright';
 
 // The API validates and defaults these fields with its v2 action schema.
 export type BrowserAction =
+  | { type: 'goto'; url: string }
   | { type: 'wait'; milliseconds: number }
   | { type: 'wait'; selector: string }
   | { type: 'click'; selector: string; all?: boolean }
-  | { type: 'write'; text: string }
-  | { type: 'press'; key: string }
+  | { type: 'write'; text: string; selector?: string; fill?: boolean }
+  | { type: 'press'; key: string; selector?: string }
   | { type: 'scroll'; direction?: 'up' | 'down'; selector?: string }
   | {
       type: 'screenshot';
@@ -29,6 +30,7 @@ interface ActionResults {
 }
 
 export class BrowserActionError extends Error {}
+export class BrowserActionTimeout extends BrowserActionError {}
 
 const selectorTimeout = 5_000;
 
@@ -148,8 +150,13 @@ async function runAction(
   session: CDPSession,
   action: BrowserAction,
   results: ActionResults,
+  navigate?: (url: string) => Promise<void>,
 ) {
   switch (action.type) {
+    case 'goto':
+      if (!navigate) throw new BrowserActionError('Navigation is unavailable');
+      await navigate(action.url);
+      break;
     case 'wait':
       if ('milliseconds' in action) {
         await page.waitForTimeout(action.milliseconds);
@@ -171,6 +178,14 @@ async function runAction(
     }
     case 'write':
     case 'press':
+      if (action.selector !== undefined) {
+        const target = page.locator(action.selector).first();
+        if (action.type === 'write' && action.fill) {
+          await target.fill(action.text, { timeout: selectorTimeout });
+          break;
+        }
+        await target.focus({ timeout: selectorTimeout });
+      }
       // The load event can precede the frame in which Chromium applies autofocus.
       await page.evaluate(
         () =>
@@ -257,6 +272,7 @@ export async function runActions(
   session: CDPSession,
   actions: BrowserAction[],
   deadline: number,
+  navigate?: (url: string) => Promise<void>,
 ) {
   const results: ActionResults = {
     screenshots: [],
@@ -272,7 +288,7 @@ export async function runActions(
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new errors.TimeoutError();
       await Promise.race([
-        runAction(page, session, action, results),
+        runAction(page, session, action, results, navigate),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new errors.TimeoutError()),
@@ -283,11 +299,11 @@ export async function runActions(
     } catch (error) {
       if (error instanceof BrowserActionError) throw error;
       // Playwright errors can contain typed text, scripts or page content.
-      const reason =
-        error instanceof errors.TimeoutError ? 'timed out' : 'failed';
-      throw new BrowserActionError(
-        `Action ${index + 1} (${action.type}) ${reason}`,
-      );
+      const label = `Action ${index + 1} (${action.type})`;
+      if (error instanceof errors.TimeoutError) {
+        throw new BrowserActionTimeout(`${label} timed out`);
+      }
+      throw new BrowserActionError(`${label} failed`);
     } finally {
       clearTimeout(timer);
     }

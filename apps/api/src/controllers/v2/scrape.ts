@@ -39,6 +39,7 @@ import type {
 import type { BillingMetadata } from "../../lib/billing-types";
 import { jsonRecordSchema } from "../../lib/json-types";
 import type { InternalOptions } from "../../scraper/scrapeURL";
+import { registerInteraction } from "./interact";
 import { readAgentInterop, readBooleanField } from "./agent-interop";
 
 const AGENT_INTEROP_CONCURRENCY_BOOST = 3;
@@ -615,6 +616,13 @@ export async function scrapeController(
         },
         [responseDocument],
       );
+      if (!zeroDataRetention && responseDocument.metadata.scrapeId) {
+        await registerInteraction(
+          req.auth.team_id,
+          responseDocument.metadata.scrapeId,
+          req.body.url,
+        ).catch(() => logger.warn("Could not register scrape for Interact"));
+      }
       return res.status(200).json(payload);
     },
     {

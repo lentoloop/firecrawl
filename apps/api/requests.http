@@ -12,24 +12,14 @@ content-type: application/json
   "url": "https://firecrawl.dev"
 }
 
-### Scrape Website (Replay-ready for scrape interact APIs)
+### Scrape Website (get a scrape ID for Interact)
 # @name scrapeForBrowser
 POST {{baseUrl}}/v2/scrape HTTP/1.1
 Authorization: Bearer {{$dotenv TEST_API_KEY}}
 content-type: application/json
 
 {
-  "url": "https://firecrawl.dev",
-  "actions": [
-    {
-      "type": "executeJavascript",
-      "script": "window.location.href = 'https://firecrawl-test-site.vercel.app'"
-    },
-    {
-      "type": "wait",
-      "milliseconds": 2000
-    }
-  ]
+  "url": "https://firecrawl-test-site.vercel.app"
 }
 
 ### Interact With Scrape Browser Session (POST /interact)
@@ -40,7 +30,7 @@ Authorization: Bearer {{$dotenv TEST_API_KEY}}
 content-type: application/json
 
 {
-  "code": "const title = await page.title(); const url = page.url(); console.log('url=', url, 'title=', JSON.stringify(title)); JSON.stringify({ url, title });",
+  "code": "await page.evaluate(() => ({ url: location.href, title: document.title }));",
   "language": "node",
   "timeout": 30
 }
