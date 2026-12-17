@@ -1,4 +1,5 @@
-import { createServer, type Server } from "node:http";
+import { EventEmitter, once } from "node:events";
+import { createServer, request, type Server } from "node:http";
 import { config } from "../../../config";
 import {
   HAS_FIRE_ENGINE,
@@ -25,6 +26,110 @@ const AUTH_PROXY_PORT = Number(
 const SERVICE_OFF = process.env.TEST_STEALTH_SERVICE_DISABLED === "true";
 const NORMAL = !UNREACHABLE && !AUTH_PROXY_PORT && !SERVICE_OFF;
 const LOCAL = process.env.ALLOW_LOCAL_WEBHOOKS === "true" && !HAS_PROXY;
+const queueProxyPorts = (process.env.TEST_STEALTH_QUEUE_PROXY_PORTS ?? "")
+  .split(",")
+  .map(Number);
+
+testIf(
+  TEST_SELF_HOST &&
+    HAS_PLAYWRIGHT &&
+    STEALTH &&
+    LOCAL &&
+    process.env.MAX_CONCURRENT_PAGES === "1" &&
+    queueProxyPorts.length === 2 &&
+    queueProxyPorts.every(port => port > 0) &&
+    process.env.STEALTH_PROXY_SERVERS ===
+      queueProxyPorts.map(port => `http://127.0.0.1:${port}`).join(","),
+)(
+  "keeps the first stealth proxy available when a queued request disconnects",
+  async () => {
+    const holderEvents = new EventEmitter();
+    const holdingPage = once(holderEvents, "holding");
+    const releasePage = once(holderEvents, "release");
+    const hits: string[] = [];
+    const servers = queueProxyPorts.map((port, index) => {
+      const server = createServer(async (req, res) => {
+        res.setHeader("Content-Type", "text/html");
+        if (req.url === "/hold") {
+          holderEvents.emit("holding");
+          await releasePage;
+        } else {
+          hits.push(`${index}:${new URL(req.url!, "http://test").pathname}`);
+        }
+        res.end(`<p>Proxy ${index}</p>`);
+      });
+      return server.listen(port, "127.0.0.1");
+    });
+
+    const serviceUrl = config.PLAYWRIGHT_MICROSERVICE_URL!;
+    const target = `http://127.0.0.1:${queueProxyPorts[0]}`;
+    const serviceRequest = async (path: string, stealth = false) => {
+      const response = await fetch(serviceUrl + (stealth ? "/stealth" : ""), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: target + path }),
+        signal: AbortSignal.timeout(scrapeTimeout),
+      });
+      return response.json();
+    };
+    const checkBusy = async () => {
+      const response = await fetch(new URL("/health", serviceUrl), {
+        signal: AbortSignal.timeout(scrapeTimeout),
+      });
+      expect(await response.json()).toMatchObject({ activePages: 1 });
+    };
+
+    await Promise.all(servers.map(server => once(server, "listening")));
+    const holder = serviceRequest("/hold");
+    try {
+      await Promise.race([
+        holdingPage,
+        holder.then(() => {
+          throw new Error(
+            "The holding scrape ended before reaching the fixture",
+          );
+        }),
+      ]);
+      const cancelled = request(serviceUrl + "/stealth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      cancelled.on("error", () => {});
+      const closed = new Promise<void>(resolve =>
+        cancelled.once("close", resolve),
+      );
+      const sent = once(cancelled, "finish");
+      cancelled.end(JSON.stringify({ url: target + "/cancelled" }));
+      try {
+        await sent;
+        await checkBusy();
+      } finally {
+        cancelled.destroy();
+        await closed;
+      }
+      await checkBusy();
+      holderEvents.emit("release");
+      expect(await holder).toMatchObject({ pageStatusCode: 200 });
+
+      expect(await serviceRequest("/first", true)).toMatchObject({
+        pageStatusCode: 200,
+        proxySelection: "stealth",
+      });
+      expect(await serviceRequest("/second", true)).toMatchObject({
+        pageStatusCode: 200,
+        proxySelection: "stealth",
+      });
+      expect(hits.filter(hit => !hit.endsWith("/favicon.ico"))).toEqual([
+        "0:/first",
+        "1:/second",
+      ]);
+    } finally {
+      holderEvents.emit("release");
+      await Promise.all(servers.map(server => server[Symbol.asyncDispose]()));
+    }
+  },
+  scrapeTimeout,
+);
 
 const BOT_CHECK = `<main><h1 id="verdict">pending</h1></main>
 <script>

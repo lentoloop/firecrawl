@@ -613,13 +613,8 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
     country && proxy.metadata.proxySelection !== 'country'
       ? `Browser location emulated without a country proxy. The egress IP may be outside ${country}.`
       : undefined;
-  const { stealthUpstream, usesUpstreamProxy } =
-    proxy.port === undefined
-      ? selectRequestProxy(PROXY_SERVER, stealth ? stealthProxies : undefined)
-      : { stealthUpstream: undefined, usesUpstreamProxy: true };
-  const proxyMetadata = stealthUpstream
-    ? { proxySelection: 'stealth' }
-    : proxy.metadata;
+  let proxyMetadata: typeof proxy.metadata | { proxySelection: 'stealth' } =
+    proxy.metadata;
 
   if (!browser) {
     await initializeBrowser();
@@ -639,6 +634,12 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
 
   try {
     if (res.destroyed) return;
+    const { stealthUpstream, usesUpstreamProxy } =
+      proxy.port === undefined
+        ? selectRequestProxy(PROXY_SERVER, stealth ? stealthProxies : undefined)
+        : { stealthUpstream: undefined, usesUpstreamProxy: true };
+    if (stealthUpstream) proxyMetadata = { proxySelection: 'stealth' };
+
     const getHeader = (name: string) =>
       Object.entries(headers ?? {}).find(
         ([key]) => key.toLowerCase() === name,
