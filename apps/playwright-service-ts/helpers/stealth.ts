@@ -71,7 +71,10 @@ let stealthBrowser: Promise<Browser> | null = null;
 export const getStealthBrowser = (options: LaunchOptions): Promise<Browser> => {
   if (!stealthBrowser) {
     const chromium = addExtra(baseChromium);
-    chromium.use(StealthPlugin());
+    const plugin = StealthPlugin();
+    // Chromium exposes the request's locale through the native language getters.
+    plugin.enabledEvasions.delete('navigator.languages');
+    chromium.use(plugin);
     const launching = chromium.launch(options).then(
       browser => {
         // Relaunch on the next request if Chromium exits or crashes.

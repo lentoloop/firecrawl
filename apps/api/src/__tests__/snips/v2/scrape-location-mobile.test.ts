@@ -200,7 +200,17 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
         const url = new URL("/jp-proxy", TEST_SUITE_WEBSITE).href;
         const proxy = createServer((req, res) => {
           res.setHeader("Content-Type", "text/html");
-          res.end(`<main>JP proxy: ${req.url}</main>`);
+          res.end(`<!doctype html>
+            <main>JP proxy: ${req.url}</main>
+            <p id="headers">${req.headers["accept-language"]}|${req.headers["user-agent"]}</p>
+            <p id="browser"></p>
+            <script>
+              document.getElementById("browser").textContent = [
+                navigator.language,
+                Intl.DateTimeFormat().resolvedOptions().locale,
+                navigator.userAgent
+              ].join("|");
+            </script>`);
         });
         proxy.listen(proxyPort, "127.0.0.1");
         await once(proxy, "listening");
@@ -209,12 +219,19 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
             {
               url,
               location: { country: "JP" },
+              mobile: true,
               formats: ["rawHtml"],
               proxy: mode,
             },
             identity,
           );
           expect(result.rawHtml).toContain(`JP proxy: ${url}`);
+          expect(result.rawHtml).toMatch(
+            /id="headers">ja-JP\|[^<]*Android[^<]*Pixel 7[^<]*Mobile/,
+          );
+          expect(result.rawHtml).toMatch(
+            /id="browser">ja-JP\|ja-JP\|[^<]*Android[^<]*Pixel 7[^<]*Mobile/,
+          );
           expect(result.metadata.proxyUsed).toBe(
             mode === "stealth" ? "stealth" : "basic",
           );

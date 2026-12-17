@@ -329,7 +329,7 @@ const createContext = async (
       // Chromium's locale override replaces Accept-Language with the first
       // tag. Restore the full preference list when sending the request.
       const language = options.extraHTTPHeaders?.['Accept-Language'];
-      if (language && language !== options.locale) {
+      if (language && (stealth || language !== options.locale)) {
         return route.continue({
           headers: { ...request.headers(), 'accept-language': language },
         });
@@ -666,8 +666,10 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       )?.[1];
     // Apply explicit headers over the device and location defaults. Playwright
     // ignores a page-level user agent if the context already sets one (#2802).
-    const userAgentOverride = getHeader('user-agent');
+    const device = mobile === true ? devices['Pixel 7'] : undefined;
+    const userAgent = getHeader('user-agent') || device?.userAgent;
     const languageOverride = getHeader('accept-language');
+    const countryLanguages = options.extraHTTPHeaders?.['Accept-Language'];
     if (languageOverride && options.extraHTTPHeaders) {
       options.extraHTTPHeaders['Accept-Language'] = languageOverride;
     }
@@ -675,9 +677,9 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
     const contextBundle = await createContext(
       {
         ...options,
-        ...(mobile === true && devices['Pixel 7']),
+        ...device,
         ...(screenshot?.viewport && { viewport: screenshot.viewport }),
-        ...(userAgentOverride && { userAgent: userAgentOverride }),
+        ...(userAgent && { userAgent }),
         ignoreHTTPSErrors: skip_tls_verification,
       },
       stealthUpstream ? await ssrfProxyPortFor(stealthUpstream) : proxy.port,
@@ -757,27 +759,22 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       }
     }
 
-    // The stealth plugin replaces the user agent and Accept-Language on every
-    // page, so a caller's explicit values are applied again on the page.
-    const acceptLanguageOverride = headers
-      ? Object.entries(headers).find(
-          ([k]) => k.toLowerCase() === 'accept-language',
-        )?.[1]
-      : undefined;
-    if (stealth && userAgentOverride) {
+    // Restore request-specific emulation after the stealth plugin's page hook.
+    if (stealth && (userAgent || countryLanguages)) {
       const cdp = await requestContext.newCDPSession(page);
       await cdp.send('Network.setUserAgentOverride', {
-        userAgent: userAgentOverride,
+        userAgent: userAgent ?? (await page.evaluate(() => navigator.userAgent)),
+        acceptLanguage: countryLanguages,
       });
     }
     // Chromium rewrites the weights of an acceptLanguage override, so the
     // caller's exact value is set on each request instead.
-    if (stealth && acceptLanguageOverride) {
+    if (stealth && languageOverride && !countryLanguages) {
       await page.route('**/*', route =>
         route.fallback({
           headers: {
             ...route.request().headers(),
-            'accept-language': acceptLanguageOverride,
+            'accept-language': languageOverride,
           },
         }),
       );
