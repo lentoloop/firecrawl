@@ -318,7 +318,7 @@ const createContext = async (
       // Chromium supplies its own navigation Accept. Override it on the
       // first main-frame request so resources keep their browser defaults.
       if (
-        pendingNavigationAccept &&
+        pendingNavigationAccept !== undefined &&
         request.isNavigationRequest() &&
         !request.frame().parentFrame()
       ) {
@@ -682,7 +682,7 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
       },
       stealthUpstream ? await ssrfProxyPortFor(stealthUpstream) : proxy.port,
       stealth,
-      navigation_accept,
+      getHeader('accept') ?? navigation_accept,
     );
     requestContext = contextBundle.context;
     if (res.destroyed) return;
@@ -745,12 +745,12 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
         }
       }
 
-      // Remove user-agent (already applied at the context level) and cookie
-      // (now seeded into the jar) before forwarding the rest verbatim.
+      // User-Agent is set on the context, cookies are seeded in the jar, and
+      // Accept is scoped to the first main-frame navigation.
       const filteredHeaders = Object.fromEntries(
         Object.entries(headers).filter(([k]) => {
           const lower = k.toLowerCase();
-          return lower !== 'user-agent' && lower !== 'cookie';
+          return lower !== 'user-agent' && lower !== 'cookie' && lower !== 'accept';
         }),
       );
       if (Object.keys(filteredHeaders).length > 0) {

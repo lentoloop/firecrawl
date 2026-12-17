@@ -1,10 +1,12 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { config } from "../../../config";
 import {
   describeIf,
   HAS_FIRE_ENGINE,
   HAS_PLAYWRIGHT,
   HAS_PROXY,
+  testIf,
   TEST_SELF_HOST,
 } from "../lib";
 import { idmux, type Identity, scrapeRaw, scrapeTimeout } from "./lib";
@@ -14,10 +16,20 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
   () => {
     const markdown = "# Published Markdown\r\n\r\nOriginal source.\r\n";
     const etag = 'W/"negotiated-markdown"';
-    const requests: { path: string | undefined; accept: string | undefined }[] =
-      [];
+    const callerAccept = "text/x-markdown";
+    const requests: {
+      path: string | undefined;
+      accept: string | undefined;
+      acceptValues: string[] | undefined;
+      fixtureHeader: string | string[] | undefined;
+    }[] = [];
     const server = createServer((req, res) => {
-      requests.push({ path: req.url, accept: req.headers.accept });
+      requests.push({
+        path: req.url,
+        accept: req.headers.accept,
+        acceptValues: req.headersDistinct.accept,
+        fixtureHeader: req.headers["x-fixture-header"],
+      });
       if (req.url === "/style.css") {
         res.setHeader("Content-Type", "text/css");
         res.end("body { color: black; }");
@@ -25,13 +37,16 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
       }
       const prefersMarkdown =
         req.headers.accept?.split(",")[0].trim() === "text/markdown";
+      const acceptsCallerMarkdown =
+        req.url?.startsWith("/caller-") && req.headers.accept === callerAccept;
       if (
         (req.url === "/negotiated" && prefersMarkdown) ||
-        req.url === "/always-markdown"
+        req.url === "/always-markdown" ||
+        acceptsCallerMarkdown
       ) {
         res
           .writeHead(200, {
-            "Content-Type": "text/markdown; charset=utf-8",
+            "Content-Type": `${acceptsCallerMarkdown ? callerAccept : "text/markdown"}; charset=utf-8`,
             ETag: etag,
             Vary: "Accept",
           })
@@ -91,6 +106,56 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
       scrapeTimeout,
     );
 
+    for (const proxy of ["basic", "stealth"] as const) {
+      testIf(proxy === "basic" || config.PLAYWRIGHT_STEALTH)(
+        `honors a mixed-case caller Accept on one ${proxy} document request`,
+        async () => {
+          const path = `/caller-${proxy}`;
+          const response = await scrapeRaw(
+            {
+              url: origin + path,
+              proxy,
+              ...(proxy === "stealth" && {
+                location: { country: "JP", languages: ["ja-JP", "en-US"] },
+              }),
+              headers: {
+                aCcEpT: callerAccept,
+                "X-Fixture-Header": "preserved",
+              },
+              waitFor: "body",
+              formats: [
+                { type: "markdown", sourcePreference: ["markdown-direct"] },
+              ],
+            },
+            identity,
+          );
+          const documentRequests = requests.filter(
+            request => request.path === path,
+          );
+
+          expect(
+            response.statusCode,
+            JSON.stringify({
+              body: response.body,
+              documentRequests,
+            }),
+          ).toBe(200);
+          expect(response.body.data).toMatchObject({
+            markdown,
+            metadata: {
+              etag,
+              markdownSource: "markdown-direct",
+              proxyUsed: proxy,
+            },
+          });
+          expect(documentRequests).toMatchObject([
+            { acceptValues: [callerAccept], fixtureHeader: "preserved" },
+          ]);
+        },
+        scrapeTimeout,
+      );
+    }
+
     it(
       "returns 422 when HTML conversion is disallowed on an HTML-only page",
       async () => {
@@ -114,13 +179,15 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
       scrapeTimeout,
     );
 
-    it(
-      "keeps the browser's subresource Accept when converting HTML fallback",
-      async () => {
+    it.each(["generated", "caller"])(
+      "keeps the browser's subresource Accept with a %s document Accept",
+      async source => {
         requests.length = 0;
+        const path = `/html-fallback-${source}`;
         const response = await scrapeRaw(
           {
-            url: origin + "/html-fallback",
+            url: origin + path,
+            ...(source === "caller" && { headers: { aCcEpT: callerAccept } }),
             waitFor: "body",
             formats: [
               {
@@ -137,17 +204,20 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
           markdown: expect.stringContaining("HTML fallback"),
           metadata: { markdownSource: "html-conversion" },
         });
-        expect(
-          requests.filter(request => request.path === "/html-fallback"),
-        ).toEqual([
-          {
-            path: "/html-fallback",
-            accept: expect.stringMatching(/^text\/markdown,/),
-          },
-        ]);
+        expect(requests.filter(request => request.path === path)).toMatchObject(
+          [
+            {
+              path,
+              accept:
+                source === "caller"
+                  ? callerAccept
+                  : expect.stringMatching(/^text\/markdown,/),
+            },
+          ],
+        );
         expect(
           requests.filter(request => request.path === "/style.css"),
-        ).toEqual([
+        ).toMatchObject([
           { path: "/style.css", accept: expect.stringMatching(/^text\/css,/) },
         ]);
       },

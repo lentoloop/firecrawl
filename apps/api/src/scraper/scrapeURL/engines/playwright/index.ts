@@ -105,8 +105,8 @@ export async function scrapeURLWithPlaywright(
             ? playwrightMaxReasonableTime(meta)
             : undefined),
         headers: meta.options.headers,
-        // Apply the generated Accept to the navigation only. Caller-supplied
-        // headers still go through the regular header handling.
+        // The service prefers a caller Accept from headers and scopes the
+        // effective value to the first main-frame navigation.
         navigation_accept:
           negotiatedHeaders?.Accept !== meta.options.headers?.Accept
             ? negotiatedHeaders?.Accept
