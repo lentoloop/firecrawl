@@ -147,6 +147,26 @@ actions. It keeps classic script behavior for direct declarations such as
 destructuring, such as `const {await} = obj`, can run in the wrong mode and
 fail. Rename that binding.
 
+## Screenshots
+
+Include `{ "type": "screenshot" }` in `formats` on `POST /v2/scrape`.
+The bundled Playwright service returns a JPEG data URL in `data.screenshot`.
+The desktop capture defaults to 1280 × 800. Set `fullPage` to capture the
+scrollable page, `quality` to a value from 1 to 100, or `viewport` to override
+the default dimensions. [Playwright screenshot options](./apps/playwright-service-ts/README.md#screenshots)
+
+## Monitors
+
+Use `POST /v2/monitor` to create a scheduled check for scrape targets. Trigger
+an immediate check with `POST /v2/monitor/{monitorId}/run`. Use
+`GET /v2/monitor/{monitorId}/checks/{checkId}` to read the check and its page
+results. A monitor can deliver `monitor.page` and `monitor.check.completed`
+events to a configured webhook.
+
+Monitor uses NuQ PostgreSQL. A new bundled database applies the monitor schema
+during initialization. Apply [monitor.sql](./apps/nuq-postgres/monitor.sql) to
+an existing NuQ PostgreSQL database before creating monitors.
+
 ## Check the scrape proxy
 
 The v2 API accepts `proxy: "basic"`, `"auto"`, `"stealth"` and `"enhanced"`

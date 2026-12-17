@@ -178,35 +178,55 @@ describeIf(TEST_SELF_HOST)("V2 self-hosted browser emulation", () => {
 
   // Only bind an explicitly reserved test port, never an operator's proxy.
   const proxyPort = Number(process.env.TEST_COUNTRY_PROXY_PORT);
-  itIf(
+  const canTestCountryProxy =
     canScrapeLocal &&
-      ALLOW_TEST_SUITE_WEBSITE &&
-      proxyPort > 0 &&
-      process.env.PROXY_SERVER_JP === `http://127.0.0.1:${proxyPort}`,
-  )(
-    "routes Japanese requests through the local country proxy without a warning",
-    async () => {
-      const url = new URL("/jp-proxy", TEST_SUITE_WEBSITE).href;
-      const proxy = createServer((req, res) => {
-        res.setHeader("Content-Type", "text/html");
-        res.end(`<main>JP proxy: ${req.url}</main>`);
-      });
-      proxy.listen(proxyPort, "127.0.0.1");
-      await once(proxy, "listening");
-      try {
-        const result = await scrape(
-          { url, location: { country: "JP" }, formats: ["rawHtml"] },
-          identity,
-        );
-        expect(result.rawHtml).toContain(`JP proxy: ${url}`);
-        expect(result.warning).toBeUndefined();
-        expect(result).not.toHaveProperty("proxySelection");
-        expect(result).not.toHaveProperty("proxyCountry");
-      } finally {
-        proxy.close();
-        await once(proxy, "close");
-      }
-    },
-    scrapeTimeout,
-  );
+    ALLOW_TEST_SUITE_WEBSITE &&
+    proxyPort > 0 &&
+    process.env.PROXY_SERVER_JP === `http://127.0.0.1:${proxyPort}`;
+  const stealthPort = Number(process.env.TEST_COUNTRY_STEALTH_UPSTREAM_PORT);
+  const hasAlternativeStealthProxy =
+    config.PLAYWRIGHT_STEALTH &&
+    process.env.STEALTH_MODE === "true" &&
+    stealthPort > 0 &&
+    stealthPort !== proxyPort &&
+    process.env.STEALTH_PROXY_SERVERS === `http://127.0.0.1:${stealthPort}`;
+
+  for (const mode of ["auto", "stealth"] as const) {
+    itIf(
+      canTestCountryProxy && (mode === "auto" || hasAlternativeStealthProxy),
+    )(
+      `routes Japanese requests through the country proxy with proxy ${mode}`,
+      async () => {
+        const url = new URL("/jp-proxy", TEST_SUITE_WEBSITE).href;
+        const proxy = createServer((req, res) => {
+          res.setHeader("Content-Type", "text/html");
+          res.end(`<main>JP proxy: ${req.url}</main>`);
+        });
+        proxy.listen(proxyPort, "127.0.0.1");
+        await once(proxy, "listening");
+        try {
+          const result = await scrape(
+            {
+              url,
+              location: { country: "JP" },
+              formats: ["rawHtml"],
+              proxy: mode,
+            },
+            identity,
+          );
+          expect(result.rawHtml).toContain(`JP proxy: ${url}`);
+          expect(result.metadata.proxyUsed).toBe(
+            mode === "stealth" ? "stealth" : "basic",
+          );
+          expect(result.warning).toBeUndefined();
+          expect(result).not.toHaveProperty("proxySelection");
+          expect(result).not.toHaveProperty("proxyCountry");
+        } finally {
+          proxy.close();
+          await once(proxy, "close");
+        }
+      },
+      scrapeTimeout,
+    );
+  }
 });
