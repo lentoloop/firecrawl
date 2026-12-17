@@ -25,6 +25,11 @@ import {
   selectProxy,
   type ScrapeLocation,
 } from './helpers/location';
+import {
+  captureScreenshot,
+  type ScreenshotOptions,
+  validScreenshotOptions,
+} from './helpers/screenshots';
 import { Server } from 'proxy-chain';
 import { mountSessions } from './helpers/sessions';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
@@ -208,32 +213,6 @@ const AD_SERVING_DOMAINS = [
   'fbcdn.net',
   'amazon-adsystem.com',
 ];
-
-interface ScreenshotOptions {
-  fullPage?: boolean;
-  quality?: number;
-  viewport?: { width: number; height: number };
-}
-
-// Direct service callers don't pass through the API's v2 format schema.
-const validScreenshotOptions = (options: ScreenshotOptions): boolean => {
-  if (!options || typeof options !== 'object' || Array.isArray(options)) {
-    return false;
-  }
-  const { fullPage, quality, viewport } = options;
-  return (
-    (fullPage === undefined || typeof fullPage === 'boolean') &&
-    (quality === undefined ||
-      (Number.isFinite(quality) && quality >= 1 && quality <= 100)) &&
-    (viewport === undefined ||
-      (Number.isInteger(viewport?.width) &&
-        viewport.width > 0 &&
-        viewport.width <= 7680 &&
-        Number.isInteger(viewport.height) &&
-        viewport.height > 0 &&
-        viewport.height <= 4320))
-  );
-};
 
 interface UrlModel {
   url: string;
@@ -797,16 +776,20 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
 
     let screenshotUrl: string | undefined;
     if (screenshot) {
-      const image = await page.screenshot({
-        type: 'jpeg',
-        fullPage: screenshot.fullPage,
-        // The v2 schema accepts fractional quality, Playwright needs an integer.
-        quality: screenshot.quality === undefined
-          ? undefined
-          : Math.round(screenshot.quality),
-        timeout,
-      });
-      screenshotUrl = `data:image/jpeg;base64,${image.toString('base64')}`;
+      try {
+        screenshotUrl = await captureScreenshot(
+          page,
+          screenshot,
+          'jpeg',
+          Math.max(1, deadline - Date.now()),
+        );
+      } catch {
+        throw new BrowserActionError(
+          screenshot.selector
+            ? 'Screenshot capture failed for the requested selector.'
+            : 'Screenshot capture failed.',
+        );
+      }
     }
 
     if (!pageError) {

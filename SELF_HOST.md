@@ -147,13 +147,20 @@ actions. It keeps classic script behavior for direct declarations such as
 destructuring, such as `const {await} = obj`, can run in the wrong mode and
 fail. Rename that binding.
 
+`scroll` actions support `up`, `down`, `left` and `right`. Set `amount` to
+a pixel distance, `"viewport"` or `"max"`. Set `maxScrolls` to repeat the
+gesture up to 50 times. Scrolling stops early when the position and content
+size stop changing. Use `selector` to scroll within an element.
+
 ## Screenshots
 
 Include `{ "type": "screenshot" }` in `formats` on `POST /v2/scrape`.
-The bundled Playwright service returns a JPEG data URL in `data.screenshot`.
-The desktop capture defaults to 1280 × 800. Set `fullPage` to capture the
-scrollable page, `quality` to a value from 1 to 100, or `viewport` to override
-the default dimensions. [Playwright screenshot options](./apps/playwright-service-ts/README.md#screenshots)
+The bundled Playwright service returns an image data URL in `data.screenshot`.
+The default is a 1280 × 800 desktop JPEG. Choose `fullPage` for the entire
+page, `selector` for one visible element, or `clip` for a rectangle relative
+to the document origin. Both screenshot formats and actions accept
+`format` (`png`, `jpeg` or `webp`) and `settleAnimations` (defaults to `true`).
+[Playwright screenshot options](./apps/playwright-service-ts/README.md#screenshots)
 
 ## Monitors
 

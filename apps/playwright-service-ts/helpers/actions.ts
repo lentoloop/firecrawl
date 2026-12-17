@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { parse } from 'acorn';
 import { make, simple } from 'acorn-walk';
 import { errors, type CDPSession, type Page } from 'playwright';
+import {
+  captureScreenshot,
+  type ScreenshotOptions,
+  validScreenshotOptions,
+} from './screenshots';
 
 // The API validates and defaults these fields with its v2 action schema.
 export type BrowserAction =
@@ -11,13 +16,14 @@ export type BrowserAction =
   | { type: 'click'; selector: string; all?: boolean }
   | { type: 'write'; text: string; selector?: string; fill?: boolean }
   | { type: 'press'; key: string; selector?: string }
-  | { type: 'scroll'; direction?: 'up' | 'down'; selector?: string }
   | {
-      type: 'screenshot';
-      fullPage?: boolean;
-      quality?: number;
-      viewport?: { width: number; height: number };
+      type: 'scroll';
+      direction?: 'up' | 'down' | 'left' | 'right';
+      selector?: string;
+      amount?: number | 'viewport' | 'max';
+      maxScrolls?: number;
     }
+  | ({ type: 'screenshot' } & ScreenshotOptions)
   | { type: 'scrape' }
   | { type: 'executeJavascript'; script: string }
   | { type: 'pdf'; landscape?: boolean; scale?: number; format?: string };
@@ -197,27 +203,54 @@ async function runAction(
       else await page.keyboard.press(action.key);
       break;
     case 'scroll': {
-      const direction = action.direction === 'up' ? -1 : 1;
-      if (action.selector !== undefined) {
-        await page
-          .locator(action.selector)
-          .first()
-          .evaluate(
-            (element, sign) =>
-              element.scrollBy({
-                top: sign * element.clientHeight,
-                behavior: 'instant',
-              }),
-            direction,
-            { timeout: selectorTimeout },
-          );
-      } else {
-        await page.evaluate(
-          (sign) =>
-            window.scrollBy({ top: sign * innerHeight, behavior: 'instant' }),
-          direction,
-        );
+      const { direction = 'down', amount = 'viewport', maxScrolls = 1 } = action;
+      if (!Number.isInteger(maxScrolls) || maxScrolls < 1 || maxScrolls > 50) {
+        throw new BrowserActionError('Scroll maxScrolls must be an integer from 1 to 50');
       }
+      await page.locator(action.selector ?? ':root').first().evaluate(
+        async (element, { documentScroll, direction, amount, maxScrolls }) => {
+          const target = documentScroll
+            ? (document.scrollingElement ?? element)
+            : element;
+          const horizontal = direction === 'left' || direction === 'right';
+          const sign = direction === 'up' || direction === 'left' ? -1 : 1;
+          for (let step = 0; step < maxScrolls; step++) {
+            const { scrollLeft, scrollTop, scrollWidth, scrollHeight } = target;
+            const viewportWidth = documentScroll ? innerWidth : target.clientWidth;
+            const viewportHeight = documentScroll ? innerHeight : target.clientHeight;
+            const viewport = horizontal ? viewportWidth : viewportHeight;
+            const extent = horizontal ? scrollWidth : scrollHeight;
+            const distance =
+              typeof amount === 'number' ? amount : amount === 'max' ? extent : viewport;
+            const scroll = {
+              left: horizontal ? sign * distance : 0,
+              top: horizontal ? 0 : sign * distance,
+              behavior: 'instant' as const,
+            };
+            (documentScroll ? window : target).scrollBy(scroll);
+            if (step + 1 === maxScrolls) break;
+            // Give scroll listeners and layout a frame to expose new content.
+            await new Promise<void>(resolve =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            );
+            if (
+              target.scrollLeft === scrollLeft &&
+              target.scrollTop === scrollTop &&
+              target.scrollWidth === scrollWidth &&
+              target.scrollHeight === scrollHeight
+            ) {
+              break;
+            }
+          }
+        },
+        {
+          documentScroll: action.selector === undefined,
+          direction,
+          amount,
+          maxScrolls,
+        },
+        { timeout: selectorTimeout },
+      );
       break;
     }
     case 'scrape':
@@ -234,17 +267,18 @@ async function runAction(
       break;
     }
     case 'screenshot': {
+      if (!validScreenshotOptions(action)) {
+        throw new BrowserActionError('Invalid screenshot action options');
+      }
       const previous = page.viewportSize();
       try {
         if (action.viewport) await page.setViewportSize(action.viewport);
-        const type = action.quality === undefined ? 'png' : 'jpeg';
-        const image = await page.screenshot({
-          type,
-          quality: action.quality,
-          fullPage: action.fullPage,
-        });
         results.screenshots.push(
-          `data:image/${type};base64,${image.toString('base64')}`,
+          await captureScreenshot(
+            page,
+            action,
+            action.quality === undefined ? 'png' : 'jpeg',
+          ),
         );
       } finally {
         if (action.viewport && previous) await page.setViewportSize(previous);

@@ -76,6 +76,69 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && ALLOW_TEST_SUITE_WEBSITE)(
     );
 
     it(
+      "captures a clipped JPEG and an element PNG in the requested formats",
+      async () => {
+        const clipped = await scrape(
+          {
+            url,
+            formats: [
+              {
+                type: "screenshot",
+                format: "jpeg",
+                clip: { x: 5, y: 15, width: 90, height: 45 },
+              },
+            ],
+          },
+          identity,
+        );
+        expect(decodeScreenshot(clipped.screenshot)).toMatchObject({
+          width: 90,
+          height: 45,
+        });
+
+        const element = await scrape(
+          {
+            url,
+            formats: [{ type: "screenshot", selector: "h1", format: "png" }],
+          },
+          identity,
+        );
+        const prefix = "data:image/png;base64,";
+        expect(element.screenshot?.startsWith(prefix)).toBe(true);
+        const bytes = Buffer.from(
+          element.screenshot!.slice(prefix.length),
+          "base64",
+        );
+        expect(bytes.toString("ascii", 12, 16)).toBe("IHDR");
+        expect(bytes.readUInt32BE(20)).toBeLessThan(800);
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "returns a capture error for a missing screenshot element",
+      async () => {
+        const response = await scrapeRaw(
+          {
+            url,
+            timeout: 5_000,
+            formats: [
+              { type: "screenshot", selector: "#missing-screenshot-element" },
+            ],
+          },
+          identity,
+        );
+        expect(response.statusCode).toBeGreaterThanOrEqual(400);
+        expect(response.body).toMatchObject({
+          success: false,
+          code: "SCRAPE_ACTION_ERROR",
+          error: expect.stringContaining("Screenshot"),
+        });
+      },
+      scrapeTimeout,
+    );
+
+    it(
       "rejects an out-of-range quality with a validation error",
       async () => {
         const response = await scrapeRaw(

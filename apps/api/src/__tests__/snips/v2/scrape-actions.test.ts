@@ -56,8 +56,8 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
           <a id="none" href="/none">No content</a>
           <a id="download" href="/download">Download</a>
           <a id="hash" href="#top">Back</a>
-          <div id="list" style="height:40px;overflow:auto">
-            <div style="height:400px">Scrollable content</div>
+          <div id="list" style="width:120px;height:40px;overflow:auto">
+            <div style="width:1000px;height:400px">Scrollable content</div>
           </div>
         </main>
         <script>
@@ -95,6 +95,138 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE && !HAS_PROXY)(
     });
 
     afterAll(() => server.close());
+
+    it(
+      "scrolls horizontally by pixels and viewport, repeats gestures and reaches the end",
+      async () => {
+        const position = {
+          type: "executeJavascript" as const,
+          script: `const list = document.querySelector("#list");
+            [list.scrollLeft, list.scrollTop]`,
+        };
+        const result = await scrape(
+          {
+            url,
+            actions: [
+              {
+                type: "scroll",
+                selector: "#list",
+                direction: "right",
+                amount: 30,
+                maxScrolls: 3,
+              },
+              position,
+              {
+                type: "scroll",
+                selector: "#list",
+                direction: "right",
+                amount: "viewport",
+              },
+              position,
+              {
+                type: "scroll",
+                selector: "#list",
+                direction: "left",
+                amount: "max",
+              },
+              position,
+              {
+                type: "scroll",
+                selector: "#list",
+                amount: "max",
+                maxScrolls: 4,
+              },
+              position,
+              {
+                type: "executeJavascript",
+                script: 'document.body.style.width = "4000px"',
+              },
+              { type: "scroll", direction: "right", amount: 50, maxScrolls: 2 },
+              { type: "executeJavascript", script: "scrollX" },
+            ],
+          },
+          identity,
+        );
+        const values = result.actions?.javascriptReturns?.map(
+          entry => entry.value,
+        );
+        expect(values?.slice(0, 4)).toEqual([
+          [90, 0],
+          [210, 0],
+          [0, 0],
+          [0, 360],
+        ]);
+        expect(values?.at(-1)).toBe(100);
+      },
+      scrapeTimeout,
+    );
+
+    it(
+      "captures screenshot actions with a selector, document clip and optional animation settling",
+      async () => {
+        const result = await scrape(
+          {
+            url,
+            actions: [
+              {
+                type: "executeJavascript",
+                script: `const element = document.querySelector("#list");
+                  element.style.position = "absolute";
+                  element.style.top = "1000px";
+                  element.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 3600000, fill: "forwards" });
+                  null;`,
+              },
+              {
+                type: "screenshot",
+                clip: { x: 0, y: 1000, width: 80, height: 24 },
+                format: "webp",
+                quality: 80,
+                settleAnimations: false,
+              },
+              {
+                type: "executeJavascript",
+                script: "document.getAnimations()[0]?.playState",
+              },
+              {
+                type: "screenshot",
+                selector: "#list",
+                format: "png",
+                quality: 80,
+              },
+              {
+                type: "executeJavascript",
+                script: "document.getAnimations()[0]?.playState",
+              },
+            ],
+          },
+          identity,
+        );
+        const [webp, png] = result.actions?.screenshots ?? [];
+        const webpPrefix = "data:image/webp;base64,";
+        const pngPrefix = "data:image/png;base64,";
+        expect(webp.startsWith(webpPrefix)).toBe(true);
+        const webpBytes = Buffer.from(webp.slice(webpPrefix.length), "base64");
+        expect(webpBytes.toString("ascii", 8, 12)).toBe("WEBP");
+        const webpChunk = webpBytes.toString("ascii", 12, 16);
+        if (webpChunk === "VP8X") {
+          expect(webpBytes.readUIntLE(24, 3) + 1).toBe(80);
+          expect(webpBytes.readUIntLE(27, 3) + 1).toBe(24);
+        } else {
+          expect(webpChunk).toBe("VP8 ");
+          expect(webpBytes.readUInt16LE(26) & 0x3fff).toBe(80);
+          expect(webpBytes.readUInt16LE(28) & 0x3fff).toBe(24);
+        }
+        expect(png.startsWith(pngPrefix)).toBe(true);
+        const pngBytes = Buffer.from(png.slice(pngPrefix.length), "base64");
+        expect(pngBytes.readUInt32BE(16)).toBe(120);
+        expect(pngBytes.readUInt32BE(20)).toBe(40);
+        expect(result.actions?.javascriptReturns?.slice(1)).toEqual([
+          { type: "string", value: "running" },
+          { type: "string", value: "finished" },
+        ]);
+      },
+      scrapeTimeout,
+    );
 
     it(
       "captures intermediate HTML in order and derives markdown from the final DOM",
