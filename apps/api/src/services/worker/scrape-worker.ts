@@ -48,6 +48,7 @@ import { hasFormatOfType } from "../../lib/format-utils";
 import { createWebhookSender, WebhookEvent } from "../webhook/index";
 import { startWebScraperPipeline } from "../../main/runWebScraper";
 import { crawlContext, jobContext } from "../../lib/request-context";
+import { processAgent } from "./agent";
 import { recordScrapeJobFinished } from "../../lib/job-metrics";
 import type {} from "../../lib/billing-state";
 import { service } from "../../service";
@@ -69,6 +70,7 @@ import {
   UnsupportedSiteError,
 } from "../../lib/error";
 import { serializeThrownError } from "../../lib/error-serde";
+import { nuqPool } from "./nuq";
 import type { NuQJob } from "./nuq";
 import type {
   JobCrawlerOptions,
@@ -1345,6 +1347,19 @@ async function kickoffGetIndexLinks(
   return links;
 }
 
+// Custom headers only go to sitemaps on the crawl's own host, never to a
+// third-party host a robots.txt or sitemap index points at.
+function isSameHost(url: string, originUrl: string | undefined): boolean {
+  if (originUrl === undefined) {
+    return false;
+  }
+  try {
+    return new URL(url).hostname === new URL(originUrl).hostname;
+  } catch {
+    return false;
+  }
+}
+
 async function addKickoffSitemapJob(
   sitemapUrl: string,
   sourceJob: NuQJob<ScrapeJobKickoff | ScrapeJobKickoffSitemap>,
@@ -1719,6 +1734,9 @@ async function processKickoffSitemapJob(
       usOnly: crawler.usOnly,
       dataPolicy: crawler.dataPolicy,
       location: job.data.location,
+      headers: isSameHost(job.data.sitemapUrl, sc.originUrl)
+        ? sc.scrapeOptions?.headers
+        : undefined,
       crawlId: job.data.crawl_id,
       logger,
       isPreCrawl: sc.internalOptions?.isPreCrawl ?? false,
@@ -1913,7 +1931,19 @@ async function processJobWithTracing(
         job.id,
       );
       try {
-        if (job.data.mode === "kickoff") {
+        if (job.data.mode === "agent") {
+          await processAgent(
+            job.id,
+            job.data.request,
+            jobContext(job.data),
+            logger,
+            // Jobs queued by older API processes only have a relative timeout.
+            job.data.deadline ??
+              job.createdAt.getTime() +
+                (job.data.backlogTimeoutMs ?? config.AGENT_TIMEOUT_MS),
+          );
+          return null;
+        } else if (job.data.mode === "kickoff") {
           const result = await processKickoffJob({
             ...job,
             data: job.data,
@@ -1934,6 +1964,18 @@ async function processJobWithTracing(
             throw result.error;
           }
         } else {
+          // A backlogged scrape can outlive a deletion, a timeout or a recovered
+          // check. Confirm ownership immediately before starting network work.
+          const monitor = job.data.monitoring;
+          if (monitor?.leaseId) {
+            const active = await nuqPool.query(
+              "SELECT 1 FROM nuq.monitor_checks WHERE id=$1 AND lease_id=$2 AND status='running'",
+              [monitor.checkId, monitor.leaseId],
+            );
+            if (!active.rowCount) {
+              return null;
+            }
+          }
           let result: ProcessJobResult;
           try {
             result = await processJob({

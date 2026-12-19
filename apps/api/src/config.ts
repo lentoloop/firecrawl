@@ -2,8 +2,6 @@ import "dotenv/config";
 import { z } from "zod";
 import { emptyStringAsUndefined } from "./config-helpers";
 
-export { emptyStringAsUndefined };
-
 /* Codecs */
 const delimitedList = (separator = ",") => {
   return z.codec(z.string(), z.array(z.string()), {
@@ -131,6 +129,11 @@ const configSchema = z.object({
 
   // External Services
   PLAYWRIGHT_MICROSERVICE_URL: z.string().optional(),
+  // Opt-in: the Playwright service must also run with STEALTH_MODE=true.
+  PLAYWRIGHT_STEALTH: z
+    .string()
+    .optional()
+    .transform(x => x?.toLowerCase() === "true"),
   HTML_TO_MARKDOWN_SERVICE_URL: z.string().optional(),
 
   // PDF Rust Extraction (pdf-inspector)
@@ -163,6 +166,14 @@ const configSchema = z.object({
   // AI/ML
   MODEL_NAME: z.string().optional(),
   OLLAMA_BASE_URL: z.string().optional(),
+  AGENT_MAX_STEPS: z.coerce.number().int().min(1).max(100).default(12),
+  AGENT_MAX_PAGES: z.coerce.number().int().min(1).max(50).default(6),
+  AGENT_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .min(1000)
+    .max(3_600_000)
+    .default(120_000),
 
   // Testing
   TEST_API_KEY: z.string().optional(),

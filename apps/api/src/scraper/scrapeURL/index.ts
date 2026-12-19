@@ -25,6 +25,7 @@ import {
 import { applyHandoffFeatureFlags } from "./lib/handoffFeatureFlags";
 import { parseMarkdown } from "../../lib/html-to-markdown";
 import { hasFormatOfType } from "../../lib/format-utils";
+import { isRawBase64Only } from "./lib/markdownOptions";
 import {
   ActionError,
   AddFeatureError,
@@ -37,6 +38,7 @@ import {
   RemoveFeatureError,
   SiteError,
   UnsupportedFileError,
+  MarkdownNotAvailableError,
   SSLError,
   PDFInsufficientTimeError,
   PDFOCRRequiredError,
@@ -307,7 +309,10 @@ function buildFeatureFlags(
     }
   }
 
-  if (options.waitFor !== 0) {
+  if (typeof options.waitFor === "string") {
+    flags.add("waitFor");
+    flags.add("waitForSelector");
+  } else if (options.waitFor !== 0) {
     flags.add("waitFor");
   }
 
@@ -321,6 +326,22 @@ function buildFeatureFlags(
 
   if (options.mobile) {
     flags.add("mobile");
+  }
+
+  if (options.viewport !== undefined) {
+    flags.add("viewport");
+  }
+
+  if (options.colorScheme !== undefined) {
+    flags.add("colorScheme");
+  }
+
+  if (options.dismissCookies === true || options.dismissPopups === true) {
+    flags.add("dismissOverlays");
+  }
+
+  if (options.includeFrames !== undefined) {
+    flags.add("includeFrames");
   }
 
   if (options.skipTlsVerification) {
@@ -353,6 +374,10 @@ function buildFeatureFlags(
     // engines/image and lib/image-ocr-gate). Everything else stays on the
     // ordinary waterfall and fails as an unsupported file, exactly as before.
     flags.add("image");
+  }
+
+  if (hasFormatOfType(options.formats, "network")) {
+    flags.add("network");
   }
 
   if (options.blockAds === false) {
@@ -806,6 +831,12 @@ async function scrapeURLLoopIterInner(
     const hasQuestion = hasFormatOfType(meta.options.formats, "question");
     const hasQuery = hasFormatOfType(meta.options.formats, "query");
     const hasRawBase64 = hasFormatOfType(meta.options.formats, "rawBase64");
+    const rawBase64Only = isRawBase64Only(meta.options.formats);
+    const hasNetwork = hasFormatOfType(meta.options.formats, "network");
+    const isNetworkOnly =
+      hasNetwork !== undefined &&
+      !meta.needsMarkdown &&
+      meta.options.formats.every(f => f.type === "network");
     const needsMarkdown =
       meta.needsMarkdown ||
       hasMarkdown ||
@@ -818,7 +849,7 @@ async function scrapeURLLoopIterInner(
     const htmlSize = engineResult.html?.length ?? 0;
     const shouldSkipMarkdownCheck = htmlSize > MAX_HTML_SIZE_FOR_MARKDOWN_CHECK;
 
-    if (hasRawBase64) {
+    if (rawBase64Only) {
       checkMarkdown = engineResult.rawBase64 !== undefined ? "rawBase64" : "";
     } else if (
       meta.internalOptions.teamId === "sitemap" ||
@@ -873,9 +904,17 @@ async function scrapeURLLoopIterInner(
       service.engines.get(engine)?.allowEmptyContent === true &&
       isGoodStatusCode &&
       hasNoPageError;
-    const hasRequiredOutput = hasRawBase64
+    const hasRequiredOutput = rawBase64Only
       ? engineResult.rawBase64 !== undefined
-      : allowsEmptyContent || isLongEnough || !isGoodStatusCode;
+      : isNetworkOnly
+        ? engineResult.network !== undefined
+        : hasRawBase64
+          ? engineResult.rawBase64 !== undefined &&
+            (allowsEmptyContent ||
+              isLongEnough ||
+              !isGoodStatusCode ||
+              engineResult.statusCode === 204)
+          : allowsEmptyContent || isLongEnough || !isGoodStatusCode;
     const isLikelyProxyError = [401, 403, 429].includes(
       engineResult.statusCode,
     );
@@ -895,6 +934,12 @@ async function scrapeURLLoopIterInner(
           length: engineResult.html?.trim().length ?? 0,
         },
       );
+      // Stealth runs in the browser, so the retry must not stay in fast mode,
+      // which would rule the browser out. Without the server opt-in the
+      // retry stays basic and keeps fast mode, as before.
+      if (config.PLAYWRIGHT_STEALTH) {
+        meta.featureFlags.delete("useFastMode");
+      }
       throw new AddFeatureError(["stealthProxy"]);
     }
 
@@ -949,7 +994,10 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
     // TODO: handle sitemap data, see WebScraper/index.ts:280
     // TODO: ScrapeEvents
 
-    const fallbackList = await buildFallbackList(meta);
+    const fallbackList = keepStealthCapableEngines(
+      meta,
+      await buildFallbackList(meta),
+    );
 
     // Check if actions are requested but no engines support them.
     // Skip when the content was already prefetched (a browser engine already
@@ -972,7 +1020,7 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
         fallbackList.every(engine => engine.unsupportedFeatures.has("actions"))
       ) {
         throw new ActionsNotSupportedError(
-          "Actions are not supported by any available engines. Actions require Fire Engine (fire-engine) to be enabled.",
+          "Actions are not supported by any available engines. Enable Playwright or Fire Engine to use actions.",
         );
       }
     }
@@ -1328,6 +1376,18 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
       proxyUsed: engineResult.proxyUsed ?? "basic",
       postprocessorsUsed: engineResult.postprocessorsUsed,
     };
+    if (engineResult.etag) {
+      metadata.etag = engineResult.etag;
+    }
+    if (engineResult.partial) {
+      metadata.partial = true;
+    }
+    if (
+      engineResult.timedOutFormats &&
+      engineResult.timedOutFormats.length > 0
+    ) {
+      metadata.timedOutFormats = [...engineResult.timedOutFormats];
+    }
     if (engineResult.pdfMetadata?.totalPages !== undefined) {
       metadata.totalPages = engineResult.pdfMetadata.totalPages;
     }
@@ -1353,6 +1413,7 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
       rawBase64: engineResult.rawBase64,
       screenshot: engineResult.screenshot,
       actions: engineResult.actions,
+      network: engineResult.network,
       metadata,
     };
 
@@ -1387,6 +1448,51 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
       exchange: engineResult.exchange,
     };
   });
+}
+
+/**
+ * An explicit stealth request must never reach the target without the
+ * stealth browser. Core engines other than Playwright (with
+ * PLAYWRIGHT_STEALTH) fetch directly, so they are dropped. PDF and document
+ * engines stay only when they parse content a browser already downloaded.
+ * Engines added by other packages handle their own proxying.
+ */
+function keepStealthCapableEngines<T extends { engine: string }>(
+  meta: Meta,
+  fallbackList: T[],
+): T[] {
+  const proxy = meta.options.proxy as string;
+  const explicit = proxy === "stealth" || proxy === "enhanced";
+  // proxy auto retries in stealth after a block. Without the server opt-in
+  // that retry stays basic, as before.
+  const autoRetry =
+    config.PLAYWRIGHT_STEALTH && meta.featureFlags.has("stealthProxy");
+  if (!explicit && !autoRetry) {
+    return fallbackList;
+  }
+  const kept = fallbackList.filter(({ engine }) => {
+    switch (engine) {
+      case "playwright":
+        return config.PLAYWRIGHT_STEALTH;
+      case "pdf":
+        return meta.pdfPrefetch != null;
+      case "document":
+        return meta.documentPrefetch != null;
+      case "fetch":
+      case "wikipedia":
+        return false;
+      default:
+        return true;
+    }
+  });
+  if (kept.length === 0) {
+    throw new ProxySelectionError(
+      config.PLAYWRIGHT_STEALTH
+        ? "No engine can fetch this request through the stealth browser. Remove fastMode or use proxy basic or auto."
+        : "Stealth proxy mode is not enabled on this server. Set PLAYWRIGHT_STEALTH=true on the API and STEALTH_MODE=true on the Playwright service, or use proxy basic or auto.",
+    );
+  }
+  return kept;
 }
 
 export async function scrapeURL(
@@ -1954,6 +2060,14 @@ export async function scrapeURL(
           meta.logger.warn("scrapeURL: Tried to scrape unsupported file", {
             error,
           });
+        } else if (error instanceof MarkdownNotAvailableError) {
+          errorType = "MarkdownNotAvailableError";
+          meta.logger.warn(
+            "scrapeURL: Site did not publish Markdown directly as required by sourcePreference",
+            {
+              error,
+            },
+          );
         } else if (error instanceof PDFInsufficientTimeError) {
           errorType = "PDFInsufficientTimeError";
           meta.logger.warn("scrapeURL: Insufficient time to process PDF", {

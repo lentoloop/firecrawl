@@ -86,6 +86,7 @@ export class WebhookSender {
   async send<T extends WebhookEvent>(
     event: T,
     data: WebhookEventDataMap[T],
+    webhookId: string = randomUUID(),
   ): Promise<WebhookSendResult> {
     if (!this.shouldSendEvent(event)) {
       return { attempted: false, skipped: true };
@@ -97,7 +98,7 @@ export class WebhookSender {
           success: eventData.success,
           type: event,
           jobId: this.context.jobId,
-          webhookId: randomUUID(), // Unique ID for this webhook delivery (used for e.g. retries)
+          webhookId,
           data: "data" in eventData ? eventData.data : [],
           error: "error" in eventData ? eventData.error : undefined,
           metadata: this.config.metadata || undefined,
@@ -106,7 +107,7 @@ export class WebhookSender {
           success: eventData.success,
           type: event,
           id: this.context.jobId,
-          webhookId: randomUUID(), // Unique ID for this webhook delivery (used for e.g. retries)
+          webhookId,
           data: "data" in eventData ? eventData.data : [],
           error: "error" in eventData ? eventData.error : undefined,
           metadata: this.config.metadata || undefined,

@@ -98,8 +98,8 @@ describe("coreLlmProviders and getModel", () => {
           .find(p => p.name === "ollama")
           ?.enabled(),
       ).toBe(false);
-      expect(whitespaceKey.getModel("gpt-4o-mini").provider).toBe(
-        "openai.responses",
+      expect(() => whitespaceKey.getModel("gpt-4o-mini")).toThrow(
+        expect.objectContaining({ code: "LLM_NOT_CONFIGURED" }),
       );
     } finally {
       whitespaceKey.cleanup();
@@ -283,6 +283,22 @@ describe("coreLlmProviders and getModel", () => {
     }
   });
 
+  it("does not construct a disabled provider's model", async () => {
+    const model = vi.fn((id: string) => fakeModel(id));
+    const { getModel, cleanup } = await loadFresh([
+      { name: "openai", enabled: () => false, model },
+      { name: "ollama", enabled: () => true, model },
+    ]);
+    try {
+      expect(() => getModel("gpt-4o-mini", "openai")).toThrow(
+        expect.objectContaining({ code: "LLM_NOT_CONFIGURED" }),
+      );
+      expect(model).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+  });
+
   it("throws when the requested provider is not registered", async () => {
     const { getModel, cleanup } = await loadFresh();
     try {
@@ -300,6 +316,33 @@ describe("coreLlmProviders and getModel", () => {
         );
       }
     } finally {
+      cleanup();
+    }
+  });
+
+  it("can call a keyless OpenAI-compatible base URL", async () => {
+    vi.stubEnv("OPENAI_API_KEY", undefined);
+    vi.stubEnv("OPENAI_BASE_URL", "http://localhost/v1");
+    const { getModel, cleanup } = await loadFresh();
+    const fetch = vi.fn(async () =>
+      Response.json({
+        id: "resp_local",
+        created_at: 1,
+        model: "local",
+        output: [],
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    try {
+      await getModel("local").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }],
+      });
+      expect(fetch).toHaveBeenCalledWith(
+        "http://localhost/v1/responses",
+        expect.anything(),
+      );
+    } finally {
+      vi.unstubAllGlobals();
       cleanup();
     }
   });

@@ -28,6 +28,7 @@ export interface CoreEngineSpec<N extends EngineName = EngineName> {
 export const coreEngineFeatures = {
   actions: { priority: 20 },
   waitFor: { priority: 1 },
+  waitForSelector: { priority: 10 },
   screenshot: { priority: 10 },
   "screenshot@fullScreen": { priority: 10 },
   pdf: { priority: 100 },
@@ -37,9 +38,14 @@ export const coreEngineFeatures = {
   useFastMode: { priority: 90 },
   location: { priority: 10 },
   mobile: { priority: 10 },
+  viewport: { priority: 10 },
+  colorScheme: { priority: 10 },
+  dismissOverlays: { priority: 10 },
+  includeFrames: { priority: 10 },
   skipTlsVerification: { priority: 10 },
   stealthProxy: { priority: 20 },
   disableAdblock: { priority: 10 },
+  network: { priority: 25 },
 } as const satisfies Record<EngineFeatureName, EngineFeature>;
 
 // Registration order matches the waterfall tie-break order.
@@ -58,7 +64,13 @@ const coreEngineSpecsList = [
     name: "playwright",
     quality: 20,
     features: {
+      actions: true,
       waitFor: true,
+      waitForSelector: true,
+      screenshot: true,
+      "screenshot@fullScreen": true,
+      location: true,
+      mobile: true,
       skipTlsVerification: true,
     },
     method: "scrapeURLWithPlaywright",
@@ -108,3 +120,20 @@ export type CoreEngineName = (typeof coreEngineSpecsList)[number]["name"];
 
 export const coreEngineSpecs: ReadonlyArray<CoreEngineSpec<CoreEngineName>> =
   coreEngineSpecsList;
+
+/**
+ * Playwright only fetches through a stealth browser when the server opts in
+ * with PLAYWRIGHT_STEALTH=true, so it only advertises stealthProxy then.
+ * Reads the environment directly to keep this module free of runtime imports.
+ */
+export function coreEngineFeaturesFor(
+  spec: CoreEngineSpec,
+): CoreEngineSpec["features"] {
+  if (
+    spec.name === "playwright" &&
+    process.env.PLAYWRIGHT_STEALTH?.toLowerCase() === "true"
+  ) {
+    return { ...spec.features, stealthProxy: true };
+  }
+  return spec.features;
+}

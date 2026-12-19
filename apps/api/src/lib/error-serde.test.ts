@@ -10,6 +10,7 @@ import {
   ExchangeRefusedError,
   JsonExtractionContentTooLargeError,
   LockdownMissError,
+  MarkdownNotAvailableError,
   NoCachedDataError,
   NoEnginesLeftError,
   PaywalledContentError,
@@ -28,6 +29,7 @@ import {
   SiteRestrictionError,
   SSLError,
   UnsupportedFileError,
+  LlmNotConfiguredError,
   UsOnlyUnavailableError,
   ZDRViolationError,
 } from "../scraper/scrapeURL/error";
@@ -113,6 +115,15 @@ describe("deserializeTransportableError", () => {
       expect(revived.code).toBe("SCRAPE_TIMEOUT");
       expect(revived.message).toBe("slow | very slow");
       expect(revived.stack).toBe("Error: slow | very slow\n    at worker");
+    });
+
+    it("keeps a proxy connection failure distinct from a location error", () => {
+      const message = "Could not connect through the configured proxy.";
+      const revived = deserializeTransportableError(
+        wire("SCRAPE_PROXY_SELECTION_ERROR", { message }),
+      );
+      expect(revived).toBeInstanceOf(ProxySelectionError);
+      expect(revived?.message).toBe(message);
     });
   });
 
@@ -358,6 +369,12 @@ describe("the wire form of every class", () => {
       {},
     ],
     [
+      "LLM_NOT_CONFIGURED",
+      "LlmNotConfiguredError",
+      () => new LlmNotConfiguredError("No provider configured"),
+      {},
+    ],
+    [
       "US_ONLY_UNAVAILABLE",
       "UsOnlyUnavailableError",
       () => new UsOnlyUnavailableError("No US-based route serves this request"),
@@ -462,6 +479,12 @@ describe("the wire form of every class", () => {
       "UnsupportedFileError",
       () => new UnsupportedFileError("application/zip"),
       { reason: "application/zip" },
+    ],
+    [
+      "SCRAPE_MARKDOWN_NOT_AVAILABLE",
+      "MarkdownNotAvailableError",
+      () => new MarkdownNotAvailableError("text/html; charset=utf-8"),
+      { contentType: "text/html; charset=utf-8" },
     ],
     [
       "SCRAPE_PDF_ANTIBOT_ERROR",

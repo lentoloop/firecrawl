@@ -20,6 +20,31 @@ export class EngineError extends Error {
   }
 }
 
+export class LlmNotConfiguredError extends TransportableError {
+  static readonly codes: ReadonlyArray<ErrorCode> = ["LLM_NOT_CONFIGURED"];
+
+  constructor(message: string) {
+    super("LLM_NOT_CONFIGURED", message);
+  }
+
+  get httpStatus(): number {
+    return 400;
+  }
+
+  get propagateFromExtraction(): boolean {
+    return true;
+  }
+
+  static deserialize(
+    _: ErrorCode,
+    data: ReturnType<typeof this.prototype.serialize>,
+  ) {
+    const error = new LlmNotConfiguredError(data.message);
+    error.stack = data.stack;
+    return error;
+  }
+}
+
 /** A route the team's US-only restriction rules out, because no US-based vendor serves it. */
 export class UsOnlyUnavailableError extends TransportableError {
   static readonly codes: ReadonlyArray<ErrorCode> = ["US_ONLY_UNAVAILABLE"];
@@ -383,10 +408,11 @@ export class ProxySelectionError extends TransportableError {
     return true;
   }
 
-  constructor() {
+  constructor(message?: string) {
     super(
       "SCRAPE_PROXY_SELECTION_ERROR",
-      "The specified proxy location could not be selected for this scrape request. This happens when the requested geographic location or proxy type is not available or is incompatible with other options in your request. To fix this: (1) Try a different location value (e.g., 'US', 'GB', 'DE'), (2) Remove the location parameter to use the default, or (3) Check that your proxy settings are compatible with other scrape options you've specified.",
+      message ??
+        "The specified proxy location could not be selected for this scrape request. This happens when the requested geographic location or proxy type is not available or is incompatible with other options in your request. To fix this: (1) Try a different location value (e.g., 'US', 'GB', 'DE'), (2) Remove the location parameter to use the default, or (3) Check that your proxy settings are compatible with other scrape options you've specified.",
     );
   }
 
@@ -400,7 +426,7 @@ export class ProxySelectionError extends TransportableError {
     _: ErrorCode,
     data: ReturnType<typeof this.prototype.serialize>,
   ) {
-    const x = new ProxySelectionError();
+    const x = new ProxySelectionError(data.message);
     x.stack = data.stack;
     return x;
   }
@@ -551,6 +577,48 @@ export class UnsupportedFileError extends TransportableError {
     data: ReturnType<typeof this.prototype.serialize>,
   ) {
     const x = new UnsupportedFileError(data.reason);
+    x.stack = data.stack;
+    return x;
+  }
+}
+
+export class MarkdownNotAvailableError extends TransportableError {
+  static readonly codes: ReadonlyArray<ErrorCode> = [
+    "SCRAPE_MARKDOWN_NOT_AVAILABLE",
+  ];
+
+  get endsEngineLoop(): boolean {
+    return true;
+  }
+
+  get httpStatus(): number {
+    return 422;
+  }
+
+  constructor(public contentType?: string) {
+    const received = contentType
+      ? ` (received Content-Type: ${contentType})`
+      : "";
+    super(
+      "SCRAPE_MARKDOWN_NOT_AVAILABLE",
+      `The site did not publish Markdown directly${received}, and sourcePreference only allows "markdown-direct". Include "html-conversion" in sourcePreference to allow HTML-to-Markdown conversion as a fallback.`,
+    );
+  }
+
+  serialize() {
+    return {
+      ...super.serialize(),
+      contentType: this.contentType,
+    };
+  }
+
+  static deserialize(
+    _: ErrorCode,
+    data: ReturnType<typeof this.prototype.serialize>,
+  ) {
+    const x = new MarkdownNotAvailableError(
+      typeof data.contentType === "string" ? data.contentType : undefined,
+    );
     x.stack = data.stack;
     return x;
   }

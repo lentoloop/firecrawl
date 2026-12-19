@@ -1,8 +1,13 @@
 import express, { Request, Response } from 'express';
+import { Agent } from 'node:http';
+import type { Socket } from 'node:net';
 import {
   chromium,
   Browser,
   BrowserContext,
+  type BrowserContextOptions,
+  type CDPSession,
+  devices,
   Route,
   Request as PlaywrightRequest,
   Page,
@@ -10,15 +15,37 @@ import {
 import dotenv from 'dotenv';
 import UserAgent from 'user-agents';
 import { getError } from './helpers/get_error';
+import {
+  type BrowserAction,
+  BrowserActionError,
+  runActions,
+} from './helpers/actions';
+import {
+  resolveLocation,
+  selectProxy,
+  type ScrapeLocation,
+} from './helpers/location';
+import {
+  captureScreenshot,
+  type ScreenshotOptions,
+  validScreenshotOptions,
+} from './helpers/screenshots';
 import { Server } from 'proxy-chain';
+import { mountSessions } from './helpers/sessions';
 import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
+import {
+  stealthEnabled,
+  ProxyRotation,
+  closeStealthBrowser,
+  getStealthBrowser,
+  parseProxyList,
+  selectRequestProxy,
+} from './helpers/stealth';
 
 dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 3003;
-
-app.use(express.json());
 
 const BLOCK_MEDIA =
   (process.env.BLOCK_MEDIA || 'False').toUpperCase() === 'TRUE';
@@ -32,6 +59,8 @@ const ALLOW_LOCAL_WEBHOOKS =
 const PROXY_SERVER = process.env.PROXY_SERVER || null;
 const PROXY_USERNAME = process.env.PROXY_USERNAME || null;
 const PROXY_PASSWORD = process.env.PROXY_PASSWORD || null;
+
+class ProxyConnectionError extends Error {}
 
 class InsecureConnectionError extends Error {
   constructor(
@@ -64,31 +93,67 @@ const assertSafeTargetUrl = async (urlString: string): Promise<void> => {
   }
 };
 
-const buildUpstreamProxyUrl = (): string | undefined => {
-  if (!PROXY_SERVER) return undefined;
-  const server = PROXY_SERVER.includes('://')
-    ? PROXY_SERVER
-    : `http://${PROXY_SERVER}`;
+const buildUpstreamProxyUrl = (
+  address: string | null,
+  username?: string | null,
+  password?: string | null,
+): string | undefined => {
+  if (!address) return undefined;
+  const server = address.includes('://') ? address : `http://${address}`;
   const url = new URL(server);
-  if (PROXY_USERNAME) url.username = PROXY_USERNAME;
-  if (PROXY_PASSWORD) url.password = PROXY_PASSWORD;
+  if (username) url.username = username;
+  if (password) url.password = password;
   return url.toString();
 };
 
-const startSSRFProxy = async (): Promise<number> => {
+const startSSRFProxy = async (upstreamProxyUrl?: string): Promise<number> => {
+  const prepare = ssrfPrepareRequest({
+    allowLocal: ALLOW_LOCAL_WEBHOOKS,
+    upstreamProxyUrl,
+  });
+  const agents = new WeakMap<Socket, Agent>();
   const server = new Server({
     port: 0,
     host: '127.0.0.1',
-    prepareRequestFunction: ssrfPrepareRequest({
-      allowLocal: ALLOW_LOCAL_WEBHOOKS,
-      upstreamProxyUrl: buildUpstreamProxyUrl(),
-    }),
+    prepareRequestFunction: async options => {
+      const route = await prepare(options);
+      if (!options.isHttp) return route;
+
+      // A forwarded HTTP request can still be waiting for response headers
+      // when Chromium disconnects. Only close sockets owned by this client.
+      const { socket } = options.request;
+      if (socket.destroyed) throw new Error('Browser connection closed');
+      const existing = agents.get(socket);
+      if (existing) return { ...route, httpAgent: existing };
+      const httpAgent = new Agent({ keepAlive: true });
+      agents.set(socket, httpAgent);
+      socket.once('close', () => httpAgent.destroy());
+      return { ...route, httpAgent };
+    },
   });
   await server.listen();
   return server.port;
 };
 
 let ssrfProxyPort: number;
+const countryProxyPorts = new Map<string, number>();
+
+// Stealth requests rotate through operator-supplied proxies. Each upstream
+// gets its own local SSRF-guarding proxy, started on first use.
+const stealthProxies = new ProxyRotation(
+  parseProxyList(process.env.STEALTH_PROXY_SERVERS),
+);
+const stealthProxyPorts = new Map<string, Promise<number>>();
+
+const ssrfProxyPortFor = (upstream: string): Promise<number> => {
+  let port = stealthProxyPorts.get(upstream);
+  if (!port) {
+    port = startSSRFProxy(upstream);
+    stealthProxyPorts.set(upstream, port);
+    port.catch(() => stealthProxyPorts.delete(upstream));
+  }
+  return port;
+};
 
 type ContextSecurityState = {
   blockedNavigationRequestUrl: string | null;
@@ -151,55 +216,63 @@ const AD_SERVING_DOMAINS = [
 
 interface UrlModel {
   url: string;
+  actions?: BrowserAction[];
+  location?: ScrapeLocation;
+  mobile?: boolean;
   wait_after_load?: number;
   timeout?: number;
   headers?: { [key: string]: string };
+  navigation_accept?: string;
   check_selector?: string;
   skip_tls_verification?: boolean;
+  screenshot?: ScreenshotOptions;
+  stealth?: boolean;
 }
 
 let browser: Browser;
 
+const BROWSER_LAUNCH_OPTIONS = {
+  headless: true,
+  args: [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-accelerated-2d-canvas',
+    '--no-first-run',
+    '--no-zygote',
+    '--disable-gpu',
+  ],
+};
+
 const initializeBrowser = async () => {
-  browser = await chromium.launch({
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-accelerated-2d-canvas',
-      '--no-first-run',
-      '--no-zygote',
-      '--disable-gpu',
-    ],
-  });
+  browser = await chromium.launch(BROWSER_LAUNCH_OPTIONS);
 };
 
 const createContext = async (
-  skipTlsVerification: boolean = false,
-  userAgentOverride?: string,
+  options: BrowserContextOptions = {},
+  proxyPort = ssrfProxyPort,
+  stealth = false,
+  navigationAccept?: string,
 ): Promise<{
   context: BrowserContext;
   securityState: ContextSecurityState;
 }> => {
-  const userAgent = userAgentOverride || new UserAgent().toString();
-  const viewport = { width: 1280, height: 800 };
   const securityState: ContextSecurityState = {
     blockedNavigationRequestUrl: null,
   };
 
-  const contextOptions: any = {
-    userAgent,
-    viewport,
-    ignoreHTTPSErrors: skipTlsVerification,
+  const contextBrowser = stealth
+    ? await getStealthBrowser(BROWSER_LAUNCH_OPTIONS)
+    : browser;
+  const newContext = await contextBrowser.newContext({
+    viewport: { width: 1280, height: 800 },
+    ...options,
+    userAgent:
+      options.userAgent ||
+      (stealth ? undefined : new UserAgent({ deviceCategory: 'desktop' }).toString()),
     serviceWorkers: 'block',
-  };
-
-  contextOptions.proxy = {
-    server: `http://127.0.0.1:${ssrfProxyPort}`,
-  };
-
-  const newContext = await browser.newContext(contextOptions);
+    proxy: { server: `http://127.0.0.1:${proxyPort}` },
+  });
 
   if (BLOCK_MEDIA) {
     await newContext.route(
@@ -210,6 +283,7 @@ const createContext = async (
     );
   }
 
+  let pendingNavigationAccept = navigationAccept;
   // Intercept all requests to avoid loading ads
   await newContext.route(
     '**/*',
@@ -234,6 +308,28 @@ const createContext = async (
         console.log(hostname);
         return route.abort();
       }
+      // Chromium's locale override replaces Accept-Language with the first
+      // tag. Restore the full preference list when sending the request.
+      const language = options.extraHTTPHeaders?.['Accept-Language'];
+      const headerOverrides: Record<string, string> = {};
+      if (language && (stealth || language !== options.locale)) {
+        headerOverrides['accept-language'] = language;
+      }
+      // Chromium supplies its own navigation Accept. Override it on the
+      // first main-frame request so resources keep their browser defaults.
+      if (
+        pendingNavigationAccept !== undefined &&
+        request.isNavigationRequest() &&
+        !request.frame().parentFrame()
+      ) {
+        headerOverrides.accept = pendingNavigationAccept;
+        pendingNavigationAccept = undefined;
+      }
+      if (Object.keys(headerOverrides).length > 0) {
+        return route.continue({
+          headers: { ...request.headers(), ...headerOverrides },
+        });
+      }
       return route.continue();
     },
   );
@@ -245,6 +341,7 @@ const shutdownBrowser = async () => {
   if (browser) {
     await browser.close();
   }
+  await closeStealthBrowser();
 };
 
 const isValidUrl = (urlString: string): boolean => {
@@ -256,6 +353,69 @@ const isValidUrl = (urlString: string): boolean => {
   }
 };
 
+async function trackDocuments(session: CDPSession) {
+  const responses = new Map<
+    string,
+    {
+      frameId: string;
+      requestId: string;
+      status: number;
+      headers: Record<string, string>;
+      url: string;
+    }
+  >();
+  session.on(
+    'Network.responseReceived',
+    ({ type, frameId, loaderId, requestId, response }) => {
+      if (type !== 'Document' || !frameId || !loaderId) return;
+      responses.set(loaderId, {
+        frameId,
+        requestId,
+        status: response.status,
+        headers: response.headers,
+        url: response.url,
+      });
+    },
+  );
+  await session.send('Network.enable');
+
+  // Only the committed root frame selects a response. Fragment/history changes
+  // keep its loader ID, even if a 204, download or aborted load intervened.
+  return async () => {
+    const {
+      frameTree: { frame },
+    } = await session.send('Page.getFrameTree');
+    const response = responses.get(frame.loaderId);
+    return !frame.unreachableUrl && response?.frameId === frame.id
+      ? response
+      : undefined;
+  };
+}
+
+async function captureText(
+  page: Page,
+  session: CDPSession,
+  requestId: string,
+  hasActions: boolean,
+) {
+  const { body, base64Encoded } = await session.send('Network.getResponseBody', {
+    requestId,
+  });
+  const raw = base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+  if (!hasActions) return raw;
+
+  // Chromium's HTML viewer normalizes line endings. Preserve the response
+  // verbatim unless actions changed the displayed text.
+  const text = await page.evaluate(() => {
+    if (!document.body) return '';
+    // textContent drops <br>, which innerText edits insert for newlines.
+    const body = document.body.cloneNode(true) as HTMLElement;
+    body.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    return body.textContent ?? '';
+  });
+  return text === raw.replace(/\r\n?/g, '\n') ? raw : text;
+}
+
 const scrapePage = async (
   page: Page,
   url: string,
@@ -264,13 +424,18 @@ const scrapePage = async (
   timeout: number,
   checkSelector: string | undefined,
   securityState: ContextSecurityState,
+  actions: BrowserAction[] | undefined,
+  deadline: number,
+  usesUpstreamProxy: boolean,
 ) => {
   console.log(
     `Navigating to ${url} with waitUntil: ${waitUntil} and timeout: ${timeout}ms`,
   );
-  let response;
+  const session = await page.context().newCDPSession(page);
+  const currentDocument = await trackDocuments(session);
+  let navigationResponse: Awaited<ReturnType<Page['goto']>>;
   try {
-    response = await page.goto(url, { waitUntil, timeout });
+    navigationResponse = await page.goto(url, { waitUntil, timeout });
   } catch (error) {
     if (securityState.blockedNavigationRequestUrl) {
       throw new InsecureConnectionError(
@@ -278,7 +443,29 @@ const scrapePage = async (
         'navigation to private/internal resource is not allowed',
       );
     }
+    if (
+      usesUpstreamProxy &&
+      error instanceof Error &&
+      /^page\.goto: net::ERR_(TUNNEL|PROXY)_CONNECTION_FAILED\b/.test(error.message)
+    ) {
+      throw new ProxyConnectionError();
+    }
     throw error;
+  }
+
+  // proxy-chain reports upstream proxy failures (DNS, refused or reset
+  // connections, bad credentials, timeouts) as short plain-text 590-599
+  // responses, such as 597 "Invalid upstream proxy credentials". No real
+  // site uses these codes, but check the shape too.
+  if (
+    usesUpstreamProxy &&
+    navigationResponse &&
+    navigationResponse.status() >= 590 &&
+    navigationResponse.status() <= 599 &&
+    navigationResponse.headers()['content-type'] === 'text/plain; charset=utf-8' &&
+    (await navigationResponse.text()).length < 200
+  ) {
+    throw new ProxyConnectionError();
   }
 
   if (waitAfterLoad > 0) {
@@ -293,36 +480,51 @@ const scrapePage = async (
     }
   }
 
-  let headers = null,
-    content = await page.content(),
-    landedUrl = page.url();
-  let ct: string | undefined = undefined;
-  if (response) {
-    headers = await response.allHeaders();
-    ct = Object.entries(headers).find(
-      ([key]) => key.toLowerCase() === 'content-type',
-    )?.[1];
-    if (
-      ct &&
-      (ct.toLowerCase().includes('application/json') ||
-        ct.toLowerCase().includes('text/plain'))
-    ) {
-      content = (await response.body()).toString('utf8'); // TODO: determine real encoding
-      landedUrl = response.url();
-    }
+  const actionResults = actions?.length
+    ? await runActions(page, session, actions, deadline)
+    : undefined;
+
+  const response = await currentDocument();
+  const headers = response?.headers ?? null;
+  const headerEntries = Object.entries(headers ?? {});
+  const contentType = headerEntries.find(
+    ([key]) => key.toLowerCase() === 'content-type',
+  )?.[1];
+  const etag = headerEntries.find(
+    ([key]) => key.toLowerCase() === 'etag',
+  )?.[1].trim() || undefined;
+  const mimeType = contentType?.split(';', 1)[0].trim().toLowerCase();
+  const isTextResponse =
+    mimeType === 'text/plain' || mimeType === 'application/json' ||
+    mimeType === 'text/markdown' || mimeType === 'text/x-markdown';
+  let content: string;
+  let landedUrl = page.url();
+  if (response && isTextResponse) {
+    content = await captureText(page, session, response.requestId, !!actionResults);
+    if (!actionResults) landedUrl = response.url;
+  } else {
+    content = await page.content();
+  }
+  if ((await currentDocument()) !== response) {
+    throw new Error('Document changed during capture');
   }
 
   return {
     content,
-    // Where the returned content came from: page.url() for rendered HTML
-    // (covers HTTP 3xx and client-side redirects), response.url() for raw
-    // JSON/text bodies, which come from the page.goto response.
+    actions: actionResults,
     url: landedUrl,
-    status: response ? response.status() : null,
+    status: response?.status ?? null,
     headers,
-    contentType: ct,
+    contentType,
+    etag,
   };
 };
+
+// Allow 100,000 Unicode characters, JSON escapes and session metadata.
+app.use('/interact', express.json({ limit: '1mb' }));
+const sessionStats = mountSessions(app, createContext, assertSafeTargetUrl);
+
+app.use(express.json());
 
 app.get('/health', async (req: Request, res: Response) => {
   try {
@@ -337,6 +539,8 @@ app.get('/health', async (req: Request, res: Response) => {
 
     res.status(200).json({
       status: 'healthy',
+      ...sessionStats(),
+      browserContexts: browser.contexts().length,
       maxConcurrentPages: MAX_CONCURRENT_PAGES,
       activePages: MAX_CONCURRENT_PAGES - pageSemaphore.getAvailablePermits(),
     });
@@ -349,15 +553,27 @@ app.get('/health', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/scrape', async (req: Request, res: Response) => {
+// The API sends stealth scrapes to /scrape/stealth. A service without that
+// route answers 404 instead of scraping the target directly.
+app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => {
   const {
     url,
+    actions,
     wait_after_load = 0,
     timeout = 15000,
     headers,
+    navigation_accept,
+    location,
+    mobile = false,
     check_selector,
     skip_tls_verification = false,
+    screenshot,
+    stealth: requestedStealth = false,
   }: UrlModel = req.body;
+  const stealth = requestedStealth || req.path === '/scrape/stealth';
+  const proxyUsed = stealth ? 'stealth' : 'basic';
+  // Reserve time to deliver a structured action error before the API aborts.
+  const deadline = Date.now() + timeout - 500;
 
   console.log(`================= Scrape Request =================`);
   console.log(`URL: ${url}`);
@@ -376,6 +592,20 @@ app.post('/scrape', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid URL' });
   }
 
+  if (screenshot !== undefined && !validScreenshotOptions(screenshot)) {
+    return res.status(400).json({ error: 'Invalid screenshot options' });
+  }
+
+  if (stealth && !stealthEnabled()) {
+    // 200 so the API can read proxyError and report a proxy selection error.
+    return res.json({
+      content: '',
+      pageStatusCode: 0,
+      pageError: 'Stealth mode is not enabled. Set STEALTH_MODE=true.',
+      proxyError: 'stealth_disabled',
+    });
+  }
+
   try {
     await assertSafeTargetUrl(url);
   } catch (error) {
@@ -389,11 +619,20 @@ app.post('/scrape', async (req: Request, res: Response) => {
     throw error;
   }
 
-  if (!PROXY_SERVER) {
-    console.warn(
-      '⚠️ WARNING: No proxy server provided. Your IP address may be blocked.',
-    );
+  const { country, options } = resolveLocation(location);
+  if (location && !country) {
+    return res.status(400).json({
+      error:
+        'Invalid country code. Use a valid ISO 3166-1 alpha-2 country code.',
+    });
   }
+  const proxy = selectProxy(country, countryProxyPorts, PROXY_SERVER);
+  const warning =
+    country && proxy.metadata.proxySelection !== 'country'
+      ? `Browser location emulated without a country proxy. The egress IP may be outside ${country}.`
+      : undefined;
+  let proxyMetadata: typeof proxy.metadata | { proxySelection: 'stealth' } =
+    proxy.metadata;
 
   if (!browser) {
     await initializeBrowser();
@@ -402,26 +641,54 @@ app.post('/scrape', async (req: Request, res: Response) => {
   await pageSemaphore.acquire();
 
   let requestContext: BrowserContext | null = null;
-  let securityState: ContextSecurityState | null = null;
-  let page: Page | null = null;
+  let closing: Promise<void> | undefined;
+  // Closing this request's context interrupts page.goto even during navigation.
+  const closeContext = () => {
+    closing ??= requestContext?.close().catch(error => {
+      console.error('Failed to close browser context:', error);
+    });
+    return closing;
+  };
 
   try {
-    // Extract user-agent from request headers (case-insensitive) so it can
-    // be applied at the context level.  Playwright ignores user-agent in
-    // setExtraHTTPHeaders when the context already defines one (#2802).
-    const userAgentOverride = headers
-      ? Object.entries(headers).find(
-          ([k]) => k.toLowerCase() === 'user-agent',
-        )?.[1]
-      : undefined;
+    if (res.destroyed) return;
+    const { stealthUpstream, usesUpstreamProxy } =
+      proxy.port === undefined
+        ? selectRequestProxy(PROXY_SERVER, stealth ? stealthProxies : undefined)
+        : { stealthUpstream: undefined, usesUpstreamProxy: true };
+    if (stealthUpstream) proxyMetadata = { proxySelection: 'stealth' };
+
+    const getHeader = (name: string) =>
+      Object.entries(headers ?? {}).find(
+        ([key]) => key.toLowerCase() === name,
+      )?.[1];
+    // Apply explicit headers over the device and location defaults. Playwright
+    // ignores a page-level user agent if the context already sets one (#2802).
+    const device = mobile === true ? devices['Pixel 7'] : undefined;
+    const userAgent = getHeader('user-agent') || device?.userAgent;
+    const languageOverride = getHeader('accept-language');
+    const countryLanguages = options.extraHTTPHeaders?.['Accept-Language'];
+    if (languageOverride && options.extraHTTPHeaders) {
+      options.extraHTTPHeaders['Accept-Language'] = languageOverride;
+    }
 
     const contextBundle = await createContext(
-      skip_tls_verification,
-      userAgentOverride,
+      {
+        ...options,
+        ...device,
+        ...(screenshot?.viewport && { viewport: screenshot.viewport }),
+        ...(userAgent && { userAgent }),
+        ignoreHTTPSErrors: skip_tls_verification,
+      },
+      stealthUpstream ? await ssrfProxyPortFor(stealthUpstream) : proxy.port,
+      stealth,
+      getHeader('accept') ?? navigation_accept,
     );
     requestContext = contextBundle.context;
-    securityState = contextBundle.securityState;
-    page = await requestContext.newPage();
+    if (res.destroyed) return;
+    res.once('close', closeContext);
+    const securityState = contextBundle.securityState;
+    const page = await requestContext.newPage();
 
     if (headers) {
       // A Cookie header passed through setExtraHTTPHeaders is sent on the first
@@ -431,9 +698,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
       // land on the login page. Seed the cookie jar instead so Chromium re-sends
       // it on every request, including redirects — matching what a raw HTTP
       // client does.
-      const cookieHeader = Object.entries(headers).find(
-        ([k]) => k.toLowerCase() === 'cookie',
-      )?.[1];
+      const cookieHeader = getHeader('cookie');
       if (cookieHeader) {
         // Scope cookies to the registrable domain (e.g. ".example.com"), not
         // host-only. Authenticated pages often 302 across sibling subdomains
@@ -480,17 +745,38 @@ app.post('/scrape', async (req: Request, res: Response) => {
         }
       }
 
-      // Remove user-agent (already applied at the context level) and cookie
-      // (now seeded into the jar) before forwarding the rest verbatim.
+      // User-Agent is set on the context, cookies are seeded in the jar, and
+      // Accept is scoped to the first main-frame navigation.
       const filteredHeaders = Object.fromEntries(
         Object.entries(headers).filter(([k]) => {
           const lower = k.toLowerCase();
-          return lower !== 'user-agent' && lower !== 'cookie';
+          return lower !== 'user-agent' && lower !== 'cookie' && lower !== 'accept';
         }),
       );
       if (Object.keys(filteredHeaders).length > 0) {
         await page.setExtraHTTPHeaders(filteredHeaders);
       }
+    }
+
+    // Restore request-specific emulation after the stealth plugin's page hook.
+    if (stealth && (userAgent || countryLanguages)) {
+      const cdp = await requestContext.newCDPSession(page);
+      await cdp.send('Network.setUserAgentOverride', {
+        userAgent: userAgent ?? (await page.evaluate(() => navigator.userAgent)),
+        acceptLanguage: countryLanguages,
+      });
+    }
+    // Chromium rewrites the weights of an acceptLanguage override, so the
+    // caller's exact value is set on each request instead.
+    if (stealth && languageOverride && !countryLanguages) {
+      await page.route('**/*', route =>
+        route.fallback({
+          headers: {
+            ...route.request().headers(),
+            'accept-language': languageOverride,
+          },
+        }),
+      );
     }
 
     const result = await scrapePage(
@@ -501,9 +787,30 @@ app.post('/scrape', async (req: Request, res: Response) => {
       timeout,
       check_selector,
       securityState,
+      actions,
+      deadline,
+      usesUpstreamProxy,
     );
     const pageError =
       result.status !== 200 ? getError(result.status) : undefined;
+
+    let screenshotUrl: string | undefined;
+    if (screenshot) {
+      try {
+        screenshotUrl = await captureScreenshot(
+          page,
+          screenshot,
+          'jpeg',
+          Math.max(1, deadline - Date.now()),
+        );
+      } catch {
+        throw new BrowserActionError(
+          screenshot.selector
+            ? 'Screenshot capture failed for the requested selector.'
+            : 'Screenshot capture failed.',
+        );
+      }
+    }
 
     if (!pageError) {
       console.log(`✅ Scrape successful!`);
@@ -515,32 +822,69 @@ app.post('/scrape', async (req: Request, res: Response) => {
 
     res.json({
       content: result.content,
+      actions: result.actions,
       pageStatusCode: result.status,
       contentType: result.contentType,
       url: result.url,
+      ...(result.etag && { etag: result.etag }),
+      screenshot: screenshotUrl,
+      proxyUsed,
+      warning,
+      ...proxyMetadata,
       ...(pageError && { pageError }),
     });
   } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof BrowserActionError) {
+      return res.json({ actionError: error.message, proxyUsed });
+    }
+    if (error instanceof ProxyConnectionError) {
+      return res.json({
+        content: '',
+        pageStatusCode: 502,
+        pageError: 'Could not connect through the configured proxy.',
+        proxyError: 'connection_failed',
+      });
+    }
     if (error instanceof InsecureConnectionError) {
       return res.json({
         content: '',
         pageStatusCode: 403,
         pageError: error.message,
+        ...proxyMetadata,
       });
     }
     console.error('Scrape error:', error);
-    res
-      .status(500)
-      .json({ error: 'An error occurred while fetching the page.' });
+    res.status(500).json({
+      error: 'An error occurred while fetching the page.',
+      ...proxyMetadata,
+    });
   } finally {
-    if (page) await page.close();
-    if (requestContext) await requestContext.close();
-    pageSemaphore.release();
+    res.off('close', closeContext);
+    // Closing fails if the browser disconnected; always release the permit.
+    try {
+      await closeContext();
+    } finally {
+      pageSemaphore.release();
+    }
   }
 });
 
 const start = async () => {
-  ssrfProxyPort = await startSSRFProxy();
+  ssrfProxyPort = await startSSRFProxy(
+    buildUpstreamProxyUrl(PROXY_SERVER, PROXY_USERNAME, PROXY_PASSWORD),
+  );
+  // Keep every upstream behind the same target checks. Separate listeners
+  // let concurrent contexts select a country without mutating shared state.
+  for (const [name, address] of Object.entries(process.env)) {
+    const country = /^PROXY_SERVER_([A-Z]{2})$/.exec(name)?.[1];
+    if (country && address) {
+      countryProxyPorts.set(
+        country,
+        await startSSRFProxy(buildUpstreamProxyUrl(address)),
+      );
+    }
+  }
   await initializeBrowser();
   app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
