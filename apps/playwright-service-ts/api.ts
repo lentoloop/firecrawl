@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import { Agent } from 'node:http';
 import type { Socket } from 'node:net';
 import {
@@ -77,11 +78,17 @@ const navigationNetworkErrors = new Map([
   ['ERR_TUNNEL_CONNECTION_FAILED', 'tunnel connection failed'],
 ]);
 
-// The direct local proxy emits these responses before an origin sends headers.
+// Chromium ignores Set-Cookie2, and Fetch hides it from page scripts.
+const proxyFailureHeader = 'set-cookie2';
+const proxyFailureMarker = `firecrawl-proxy-failure=${randomUUID()}`;
+
+// proxy-chain maps ENOTFOUND to 404 when forwarding without an upstream proxy.
 const directProxyNetworkErrors = new Map([
-  [594, { body: 'Connection Refused', reason: 'connection refused' }],
-  [595, { body: 'Connection Reset', reason: 'connection reset' }],
-  [596, { body: 'Broken Pipe', reason: 'connection closed' }],
+  [404, 'DNS resolution failed'],
+  [504, 'connect timeout'],
+  [594, 'connection refused'],
+  [595, 'connection reset'],
+  [596, 'connection closed'],
 ]);
 
 class InsecureConnectionError extends Error {
@@ -162,6 +169,22 @@ const startSSRFProxy = async (upstreamProxyUrl?: string): Promise<number> => {
       return { ...route, httpAgent };
     },
   });
+  if (!upstreamProxyUrl) {
+    server.server.prependListener('request', (_request, response) => {
+      const end = response.end;
+      response.end = (...args: unknown[]) => {
+        // proxy-chain forwards origin headers with writeHead before streaming.
+        // Its HTTP forwarding errors call end without having sent headers.
+        if (
+          !response.headersSent &&
+          directProxyNetworkErrors.has(response.statusCode)
+        ) {
+          response.setHeader(proxyFailureHeader, proxyFailureMarker);
+        }
+        return Reflect.apply(end, response, args);
+      };
+    });
+  }
   await server.listen();
   return server.port;
 };
@@ -532,14 +555,13 @@ const scrapePage = async (
   }
 
   if (!usesUpstreamProxy && navigationResponse) {
-    const failure = directProxyNetworkErrors.get(navigationResponse.status());
+    const reason = directProxyNetworkErrors.get(navigationResponse.status());
     if (
-      failure &&
-      navigationResponse.headers()['content-type'] ===
-        'text/plain; charset=utf-8' &&
-      (await navigationResponse.text()) === failure.body
+      reason !== undefined &&
+      (await navigationResponse.headerValue(proxyFailureHeader)) ===
+        proxyFailureMarker
     ) {
-      throw new TargetNetworkError(failure.reason);
+      throw new TargetNetworkError(reason);
     }
   }
 

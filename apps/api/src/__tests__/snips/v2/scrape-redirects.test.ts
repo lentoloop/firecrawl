@@ -4,6 +4,7 @@ import {
   ALLOW_TEST_SUITE_WEBSITE,
   describeIf,
   HAS_FIRE_ENGINE,
+  HAS_PLAYWRIGHT,
   TEST_SELF_HOST,
 } from "../lib";
 import { idmux, type Identity, scrapeRaw, scrapeTimeout } from "./lib";
@@ -27,6 +28,12 @@ describeIf(TEST_SELF_HOST && ALLOW_TEST_SUITE_WEBSITE && !HAS_FIRE_ENGINE)(
           .end("<main><h1>Redirect target</h1></main>");
       } else if (req.url === "/empty-page") {
         res.writeHead(200, { "Content-Type": "text/html" }).end();
+      } else if (req.url === "/origin-594") {
+        res
+          .writeHead(594, "Connection Refused", {
+            "Content-Type": "text/plain; charset=utf-8",
+          })
+          .end("Connection Refused");
       } else {
         res.writeHead(404).end();
       }
@@ -154,6 +161,28 @@ describeIf(TEST_SELF_HOST && ALLOW_TEST_SUITE_WEBSITE && !HAS_FIRE_ENGINE)(
           success: false,
           code: "SCRAPE_SITE_UNREACHABLE",
           error: expect.stringContaining("connection refused"),
+        });
+      },
+      scrapeTimeout,
+    );
+
+    (HAS_PLAYWRIGHT ? it : it.skip)(
+      "preserves a reachable origin's HTTP 594 in a browser scrape",
+      async () => {
+        const url = origin + "/origin-594";
+        const response = await scrapeRaw(
+          { url, formats: ["rawHtml", "screenshot"] },
+          identity,
+        );
+
+        expect(response.statusCode, JSON.stringify(response.body)).toBe(200);
+        expect(response.body).toMatchObject({
+          success: true,
+          data: {
+            rawHtml: expect.stringContaining("Connection Refused"),
+            screenshot: expect.any(String),
+            metadata: { statusCode: 594, url },
+          },
         });
       },
       scrapeTimeout,
