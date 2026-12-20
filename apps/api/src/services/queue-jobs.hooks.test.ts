@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BaseScrapeOptions } from "../controllers/v2/types";
+import {
+  getV2RequestSchemas,
+  parseBatchScrapeRequest,
+} from "../controllers/v2/types";
 import type { ScrapeJobData } from "../types";
 
 const mocks = vi.hoisted(() => {
@@ -264,6 +268,58 @@ describe("queue and concurrency hooks", () => {
       },
       { jobId: "job-crawl", kind: "crawl", teamId: "team-1" },
       { jobId: "job-batch", kind: "batchScrape", teamId: "team-1" },
+    ]);
+  });
+
+  it("publishes the cache opt-out at job.enqueued for crawl and batch scrape", async () => {
+    const onEnqueued = vi.fn();
+    installHooks({ "job.enqueued": onEnqueued });
+
+    const url = "https://example.com/redirect";
+    const options = { followRedirects: false };
+    const crawl = getV2RequestSchemas().crawl.parse({
+      url,
+      scrapeOptions: options,
+    });
+    const { urls: _urls, ...batchOptions } = parseBatchScrapeRequest({
+      urls: [url],
+      ...options,
+    });
+    await addScrapeJob(
+      makeScrapeJob({
+        url,
+        crawl_id: "crawl-1",
+        crawlerOptions: {},
+        scrapeOptions: crawl.scrapeOptions,
+      }),
+      "job-crawl",
+    );
+    await addScrapeJobs([
+      {
+        jobId: "job-batch",
+        priority: 10,
+        data: makeScrapeJob({
+          url,
+          crawl_id: "batch-1",
+          scrapeOptions: batchOptions,
+        }),
+      },
+    ]);
+
+    expect(onEnqueued).toHaveBeenCalledTimes(2);
+    expect(onEnqueued.mock.calls.map(([event]) => event)).toMatchObject([
+      {
+        kind: "crawl",
+        jobData: {
+          scrapeOptions: { followRedirects: false, storeInCache: false },
+        },
+      },
+      {
+        kind: "batchScrape",
+        jobData: {
+          scrapeOptions: { followRedirects: false, storeInCache: false },
+        },
+      },
     ]);
   });
 

@@ -17,6 +17,7 @@ import {
   mapRequestSchema,
   parseBatchScrapeRequest,
   parseRequestSchema,
+  parseStoredScrapeOptions,
   scrapeOptions,
   scrapeRequestSchema,
   searchRequestSchema,
@@ -231,6 +232,53 @@ describe("v2 request schema wiring", () => {
       expect(schemas).toBe(minimalService.schemas);
       expect(schemas.search).toBe(searchRequestSchema);
       expect(schemas.batchScrape).toBe(batchScrapeRequestSchema);
+    });
+  });
+
+  it("applies the no-follow cache policy to options parsed with a cache extension", async () => {
+    const service = createService(
+      {
+        modules: defaultModules(),
+        extensions: [
+          {
+            name: "page-cache",
+            request: asRequest({
+              scrapeOptions: { storeInCache: z.boolean().default(true) },
+            }),
+          },
+        ],
+      },
+      coreParts(),
+    );
+
+    await withService(service, async () => {
+      const schemas = getV2RequestSchemas();
+      const url = "https://example.com";
+      const options = { followRedirects: false, storeInCache: true };
+      const crawl = schemas.crawl.parse({ url, scrapeOptions: options });
+      const search = schemas.search.parse({
+        query: "example",
+        scrapeOptions: options,
+      });
+      const parsed = [
+        schemas.scrape.parse({ url, ...options }),
+        crawl.scrapeOptions,
+        parseStoredScrapeOptions(crawl.scrapeOptions),
+        search.scrapeOptions,
+        schemas.batchScrape.parse({ urls: [url], ...options }),
+        schemas.batchScrapeNoURLValidation.parse({ urls: [url], ...options }),
+        schemas.scrapeOptions.parse(options),
+      ];
+      for (const scrapeOptions of parsed) {
+        expect(scrapeOptions).toMatchObject({
+          followRedirects: false,
+          storeInCache: false,
+        });
+      }
+      expect(schemas.scrapeOptions.parse({})).toMatchObject({
+        followRedirects: true,
+        storeInCache: true,
+      });
     });
   });
 

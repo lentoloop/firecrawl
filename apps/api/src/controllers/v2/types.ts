@@ -1110,7 +1110,7 @@ const extractTransformRequired = <T extends ScrapeOptionsBase>(obj: T): T => {
     result = { ...result, timeout: 120_000 };
   }
 
-  return result;
+  return applyScrapeCachePolicy(result);
 };
 
 export const extractTransform = (
@@ -2560,7 +2560,7 @@ function applyExtractTransformAndRules<T extends ScrapeOptionsBase>(
   ) {
     result = { ...result, timeout: 60_000 };
   }
-  return result;
+  return applyScrapeCachePolicy(result);
 }
 
 // Core fields that extensions are explicitly allowed to widen.
@@ -2980,6 +2980,9 @@ export function buildV2RequestSchemas(
   ) {
     maxAgeScrapeOptionsSchemas.add(compiledScrapeOptions);
   }
+  if (Object.hasOwn(contributions.scrapeOptions, "storeInCache")) {
+    storeInCacheScrapeOptionsSchemas.add(compiledScrapeOptions);
+  }
 
   return {
     scrape,
@@ -2994,6 +2997,7 @@ export function buildV2RequestSchemas(
 }
 
 const maxAgeScrapeOptionsSchemas = new WeakSet<z.ZodType>();
+const storeInCacheScrapeOptionsSchemas = new WeakSet<z.ZodType>();
 
 /**
  * Returns whether the given compiled scrapeOptions schema accepts maxAge.
@@ -3012,6 +3016,22 @@ registerDefaultRequestSchemaBuilder(buildV2RequestSchemas);
  */
 export function getV2RequestSchemas(): RequestSchemas {
   return installedService()?.schemas ?? defaultV2RequestSchemas;
+}
+
+export function parseStoredScrapeOptions(
+  options: ScrapeOptions & { storeInCache?: boolean },
+): ScrapeOptions {
+  const schema = getV2RequestSchemas().scrapeOptions;
+  if (
+    options.followRedirects === false &&
+    options.storeInCache === false &&
+    !storeInCacheScrapeOptionsSchemas.has(schema)
+  ) {
+    // The request transform restores this derived field after strict validation.
+    const { storeInCache: _storeInCache, ...input } = options;
+    return schema.parse(input);
+  }
+  return schema.parse(options);
 }
 
 const ignoreInvalidURLsSchema = z.object({

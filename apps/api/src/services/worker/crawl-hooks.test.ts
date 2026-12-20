@@ -401,6 +401,10 @@ describe("scrape and crawl lifecycle hooks", () => {
 
       expect(mocks.addScrapeJob).toHaveBeenCalledOnce();
       const [data] = mocks.addScrapeJob.mock.calls[0];
+      if (!followRedirects) {
+        expect(data.scrapeOptions).toMatchObject({ storeInCache: false });
+      }
+      // Simulate a scrape job queued before the request parser applied the policy.
       const options = { ...data.scrapeOptions, storeInCache: true };
       await processJobInternal(
         makeNuqJob("scrape-cache-policy", { ...data, scrapeOptions: options }),
@@ -424,6 +428,7 @@ describe("scrape and crawl lifecycle hooks", () => {
       scrapeOptions: { formats: ["rawHtml"], followRedirects: false },
     });
     assert(search.scrapeOptions);
+    expect(search.scrapeOptions).toMatchObject({ storeInCache: false });
     const url = "https://example.com/page";
     mocks.startWebScraperPipeline.mockResolvedValue({
       success: true,
