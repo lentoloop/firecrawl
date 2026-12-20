@@ -8,6 +8,7 @@ import {
 } from "../../lib/otel-tracer";
 
 import {
+  applyScrapeCachePolicy,
   applyScrapeOptionsDefaults,
   scrapeOptions,
 } from "../../controllers/v2/types";
@@ -30,7 +31,10 @@ import {
   ActionError,
   AddFeatureError,
   EngineError,
+  EngineNetworkError,
+  IndexMissError,
   NoEnginesLeftError,
+  SiteUnreachableError,
   PDFAntibotError,
   PDFFetchProxyError,
   DocumentAntibotError,
@@ -583,7 +587,9 @@ async function buildMetaObject(
     }
   }
 
-  const effectiveOptions = applyScrapeOptionsDefaults(options);
+  const effectiveOptions = applyScrapeOptionsDefaults(
+    applyScrapeCachePolicy(options),
+  );
   // Image OCR follows the parsers option: on by default, off when the caller
   // sends a list without `image`. A parse upload of an image is a request to
   // parse that file, so it counts regardless. The deployment switch sits
@@ -613,7 +619,8 @@ async function buildMetaObject(
   return {
     id,
     url,
-    rewrittenUrl: rewriteUrl(url),
+    rewrittenUrl:
+      effectiveOptions.followRedirects === false ? undefined : rewriteUrl(url),
     ctx,
     state: {},
     options: effectiveOptions,
@@ -824,6 +831,13 @@ async function scrapeURLLoopIterInner(
       engine,
     );
     onStatusCode(engineResult.statusCode);
+    if (
+      meta.options.followRedirects === false &&
+      engineResult.statusCode >= 300 &&
+      engineResult.statusCode < 400
+    ) {
+      return engineResult;
+    }
 
     const hasMarkdown = hasFormatOfType(meta.options.formats, "markdown");
     const hasJson = hasFormatOfType(meta.options.formats, "json");
@@ -921,6 +935,7 @@ async function scrapeURLLoopIterInner(
 
     if (
       isLikelyProxyError &&
+      meta.options.followRedirects !== false &&
       meta.options.proxy === "auto" &&
       !meta.featureFlags.has("stealthProxy")
     ) {
@@ -1047,6 +1062,8 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
     const remainingEngines = [...fallbackList];
     let enginePromises: Array<EngineBundlePromise> = [];
     const enginesAttempted: Array<Engine> = [];
+    const networkFailures: EngineNetworkError[] = [];
+    let otherFailure = false;
 
     meta.abort.throwIfAborted();
 
@@ -1157,6 +1174,16 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
                 throw new NoEnginesLeftError(enginesAttempted);
               }
               const hooks = scrapeHooks();
+              if (error.error instanceof EngineNetworkError) {
+                networkFailures.push(error.error);
+              } else if (
+                !(
+                  isCacheEngine(error.engine) &&
+                  error.error instanceof IndexMissError
+                )
+              ) {
+                otherFailure = true;
+              }
               let nextPlan: EnginePlan | undefined;
               let handledByFallbackHook = false;
 
@@ -1340,6 +1367,16 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
       if (getOptionLockdown(meta.options)) {
         throw new LockdownMissError();
       }
+      const networkCauses = new Set(
+        networkFailures
+          .filter(error => !error.unconfirmed)
+          .map(error => error.message),
+      );
+      if (!otherFailure && networkCauses.size > 0) {
+        throw new SiteUnreachableError(
+          `The target site could not be reached (${[...networkCauses].join("; ")}).`,
+        );
+      }
       throw new NoEnginesLeftError(fallbackList.map(x => x.engine));
     }
 
@@ -1378,6 +1415,9 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
     };
     if (engineResult.etag) {
       metadata.etag = engineResult.etag;
+    }
+    if (engineResult.redirectLocation !== undefined) {
+      metadata.redirectLocation = engineResult.redirectLocation;
     }
     if (engineResult.partial) {
       metadata.partial = true;
@@ -1565,7 +1605,10 @@ export async function scrapeURL(
           meta.abort.throwIfAborted();
           if (plan.url && plan.url !== meta.url) {
             meta.url = plan.url;
-            meta.rewrittenUrl = rewriteUrl(plan.url);
+            meta.rewrittenUrl =
+              meta.options.followRedirects === false
+                ? undefined
+                : rewriteUrl(plan.url);
           }
           if (plan.unnormalizedSourceURL !== undefined) {
             meta.internalOptions.unnormalizedSourceURL =

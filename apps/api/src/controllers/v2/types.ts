@@ -938,6 +938,7 @@ const scrapeOptionFields = z.strictObject({
     .optional(),
   onlyMainContent: z.boolean().prefault(true),
   onlyCleanContent: z.boolean().prefault(false),
+  followRedirects: z.boolean().optional(),
   timeout: z.int().positive().min(1000).optional(),
   timeoutBehavior: z.enum(["fail", "return-partial"]).optional(),
   waitFor: waitForSchema,
@@ -961,19 +962,68 @@ const scrapeOptionFields = z.strictObject({
   checkPromptInjection: z.boolean().prefault(false),
 });
 
-export const baseScrapeOptions = scrapeOptionFields.refine(
-  options =>
-    !(
-      options.checkPromptInjection &&
-      options.formats.length > 0 &&
-      options.formats.every(f => f.type === "rawBase64")
-    ),
-  {
-    message:
-      "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format.",
-    path: ["checkPromptInjection"],
-  },
-);
+type RedirectOptionsCandidate = Omit<
+  Partial<z.output<typeof scrapeOptionFields>>,
+  "formats"
+> & {
+  followRedirects?: boolean;
+  formats: ReadonlyArray<unknown>;
+  lockdown?: unknown;
+  minAge?: unknown;
+  profile?: unknown;
+};
+
+function refineFollowRedirects(
+  options: RedirectOptionsCandidate,
+  ctx: z.RefinementCtx,
+) {
+  if (options.followRedirects !== false) return;
+
+  const incompatible = Object.entries({
+    actions: !!options.actions?.length,
+    screenshot: options.formats.some(f => hasFormatType(f, "screenshot")),
+    network: options.formats.some(f => hasFormatType(f, "network")),
+    waitFor: !!options.waitFor,
+    mobile: options.mobile === true,
+    viewport: options.viewport !== undefined,
+    colorScheme: options.colorScheme !== undefined,
+    dismissCookies: options.dismissCookies === true,
+    dismissPopups: options.dismissPopups === true,
+    includeFrames: options.includeFrames !== undefined,
+    blockAds: options.blockAds === false,
+    location: options.location !== undefined,
+    proxy:
+      options.proxy !== undefined && !["auto", "basic"].includes(options.proxy),
+    profile: options.profile !== undefined,
+    lockdown: options.lockdown === true,
+    minAge: options.minAge !== undefined,
+  })
+    .filter(([, enabled]) => enabled)
+    .map(([option]) => option);
+  if (incompatible.length) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["followRedirects"],
+      message: `followRedirects: false uses the HTTP fetch engine and cannot be combined with ${incompatible.join(", ")}.`,
+    });
+  }
+}
+
+export const baseScrapeOptions = scrapeOptionFields
+  .superRefine(refineFollowRedirects)
+  .refine(
+    options =>
+      !(
+        options.checkPromptInjection &&
+        options.formats.length > 0 &&
+        options.formats.every(f => f.type === "rawBase64")
+      ),
+    {
+      message:
+        "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format.",
+      path: ["checkPromptInjection"],
+    },
+  );
 
 type ScrapeOptionsBase = z.infer<typeof baseScrapeOptions>;
 
@@ -996,12 +1046,22 @@ export const waitForRefineOpts = {
   path: ["waitFor"],
 };
 
+// Page cache entries are shared with scrapes that follow redirects.
+export function applyScrapeCachePolicy<T extends { followRedirects?: boolean }>(
+  options: T,
+) {
+  return options.followRedirects === false
+    ? { ...options, storeInCache: false }
+    : options;
+}
+
 // Static-IP egress exists only on the basic tier; "auto" would retry blocked
 // pages through stealth exits outside the range the customer allowlisted.
 export const applyScrapeOptionsDefaults = <T extends ScrapeOptionsBase>(
   obj: T,
 ): T & { skipTlsVerification: boolean } => ({
   ...obj,
+  followRedirects: obj.followRedirects ?? true,
   proxy:
     obj.location?.country === "us-whitelist" && obj.proxy === "auto"
       ? "basic"
@@ -1050,7 +1110,7 @@ const extractTransformRequired = <T extends ScrapeOptionsBase>(obj: T): T => {
     result = { ...result, timeout: 120_000 };
   }
 
-  return result;
+  return applyScrapeCachePolicy(result);
 };
 
 export const extractTransform = (
@@ -1418,6 +1478,7 @@ export interface DocumentMetadata {
   url?: string;
   sourceURL?: string;
   statusCode: number;
+  redirectLocation?: string;
   scrapeId?: string;
   error?: string;
   numPages?: number;
@@ -2417,22 +2478,24 @@ interface CheckPromptInjectionCandidate {
   formats: ReadonlyArray<unknown>;
 }
 
-function applyBaseScrapeOptionsRefines<T extends CheckPromptInjectionCandidate>(
-  schema: z.ZodType<T>,
-): z.ZodType<T> {
-  return schema.refine(
-    options =>
-      !(
-        options.checkPromptInjection &&
-        options.formats.length > 0 &&
-        options.formats.every(f => hasFormatType(f, "rawBase64"))
-      ),
-    {
-      message:
-        "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format.",
-      path: ["checkPromptInjection"],
-    },
-  );
+function applyBaseScrapeOptionsRefines<
+  T extends CheckPromptInjectionCandidate & RedirectOptionsCandidate,
+>(schema: z.ZodType<T>): z.ZodType<T> {
+  return schema
+    .superRefine(refineFollowRedirects)
+    .refine(
+      options =>
+        !(
+          options.checkPromptInjection &&
+          options.formats.length > 0 &&
+          options.formats.every(f => hasFormatType(f, "rawBase64"))
+        ),
+      {
+        message:
+          "checkPromptInjection scans page markdown and cannot be used when rawBase64 is the only format.",
+        path: ["checkPromptInjection"],
+      },
+    );
 }
 
 function applyScrapeOptionsRules<T extends ScrapeOptionsBase>(
@@ -2497,7 +2560,7 @@ function applyExtractTransformAndRules<T extends ScrapeOptionsBase>(
   ) {
     result = { ...result, timeout: 60_000 };
   }
-  return result;
+  return applyScrapeCachePolicy(result);
 }
 
 // Core fields that extensions are explicitly allowed to widen.
@@ -2917,6 +2980,9 @@ export function buildV2RequestSchemas(
   ) {
     maxAgeScrapeOptionsSchemas.add(compiledScrapeOptions);
   }
+  if (Object.hasOwn(contributions.scrapeOptions, "storeInCache")) {
+    storeInCacheScrapeOptionsSchemas.add(compiledScrapeOptions);
+  }
 
   return {
     scrape,
@@ -2931,6 +2997,7 @@ export function buildV2RequestSchemas(
 }
 
 const maxAgeScrapeOptionsSchemas = new WeakSet<z.ZodType>();
+const storeInCacheScrapeOptionsSchemas = new WeakSet<z.ZodType>();
 
 /**
  * Returns whether the given compiled scrapeOptions schema accepts maxAge.
@@ -2949,6 +3016,22 @@ registerDefaultRequestSchemaBuilder(buildV2RequestSchemas);
  */
 export function getV2RequestSchemas(): RequestSchemas {
   return installedService()?.schemas ?? defaultV2RequestSchemas;
+}
+
+export function parseStoredScrapeOptions(
+  options: ScrapeOptions & { storeInCache?: boolean },
+): ScrapeOptions {
+  const schema = getV2RequestSchemas().scrapeOptions;
+  if (
+    options.followRedirects === false &&
+    options.storeInCache === false &&
+    !storeInCacheScrapeOptionsSchemas.has(schema)
+  ) {
+    // The request transform restores this derived field after strict validation.
+    const { storeInCache: _storeInCache, ...input } = options;
+    return schema.parse(input);
+  }
+  return schema.parse(options);
 }
 
 const ignoreInvalidURLsSchema = z.object({

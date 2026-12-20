@@ -2,10 +2,13 @@ import { fetch as undiciFetch } from "undici";
 import { z } from "zod";
 import type { EngineScrapeResult } from "..";
 import type { Meta } from "../..";
-import { SSLError, UnsupportedFileError } from "../../error";
+import { AddFeatureError, SSLError, UnsupportedFileError } from "../../error";
 import { TLS_CERT_ERROR_CODES } from "../utils/safeFetch";
 import { specialtyScrapeCheck } from "../utils/specialtyHandler";
-import { fileSizeLimitReason } from "../utils/downloadFile";
+import {
+  fileSizeLimitReason,
+  getDirectFetchNetworkError,
+} from "../utils/downloadFile";
 import { PDF_DOWNLOAD_MAX_FILE_SIZE } from "../pdf/types";
 import { hasFormatOfType } from "../../../../lib/format-utils";
 import {
@@ -41,7 +44,12 @@ type FetchResponseData = z.infer<typeof fetchResponseDataSchema>;
 function makeRequestTypeId(
   request: MockState["requests"][number]["options"],
 ): string {
-  return request.url + ";" + request.method;
+  return (
+    request.url +
+    ";" +
+    request.method +
+    (request.followRedirects === false ? ";manual" : "")
+  );
 }
 
 const errorWithCodeSchema = z.object({ code: z.string() });
@@ -290,8 +298,10 @@ export function decodeHtmlBuffer(
 export async function scrapeURLWithFetch(
   meta: Meta,
 ): Promise<EngineScrapeResult> {
-  const mockOptions = {
+  const followRedirects = meta.options.followRedirects !== false;
+  const mockOptions: MockState["requests"][number]["options"] = {
     url: meta.rewrittenUrl ?? meta.url,
+    followRedirects: followRedirects ? undefined : false,
 
     // irrelevant
     method: "GET",
@@ -365,9 +375,9 @@ export async function scrapeURLWithFetch(
         meta.options.headers,
         meta.options.formats,
       );
-      const x = await undiciFetch(meta.rewrittenUrl ?? meta.url, {
+      const x = await undiciFetch(mockOptions.url, {
         dispatcher: getSecureDispatcher(meta.options.skipTlsVerification),
-        redirect: "follow",
+        redirect: followRedirects ? "follow" : "manual",
         headers: requestHeaders,
         signal: meta.abort.asSignal(),
       });
@@ -445,9 +455,8 @@ export async function scrapeURLWithFetch(
         TLS_CERT_ERROR_CODES.has(causeCode)
       ) {
         throw new SSLError(meta.options.skipTlsVerification);
-      } else {
-        throw error;
       }
+      throw getDirectFetchNetworkError(error) ?? error;
     }
   }
 
@@ -461,24 +470,41 @@ export async function scrapeURLWithFetch(
     );
   }
 
-  if (!rawBase64Only) {
-    await specialtyScrapeCheck(
-      meta.logger.child({ method: "scrapeURLWithFetch/specialtyScrapeCheck" }),
-      Object.fromEntries(response.headers),
-    );
+  const isUnfollowedRedirect =
+    !followRedirects && response.status >= 300 && response.status < 400;
+
+  if (!rawBase64Only && !isUnfollowedRedirect) {
+    try {
+      await specialtyScrapeCheck(
+        meta.logger.child({
+          method: "scrapeURLWithFetch/specialtyScrapeCheck",
+        }),
+        Object.fromEntries(response.headers),
+      );
+    } catch (error: unknown) {
+      if (!followRedirects && error instanceof AddFeatureError) {
+        throw new UnsupportedFileError(
+          "File parsing requires followRedirects to be enabled.",
+        );
+      }
+      throw error;
+    }
   }
 
-  const contentType =
-    (
-      response.headers.find(x => x[0].toLowerCase() === "content-type") ?? []
-    )[1] ?? undefined;
-
+  const contentType = response.headers.find(
+    ([name]) => name.toLowerCase() === "content-type",
+  )?.[1];
   const rawEtag = (
     response.headers.find(x => x[0].toLowerCase() === "etag") ?? []
   )[1]?.trim();
+  const location = isUnfollowedRedirect
+    ? response.headers.find(([name]) => name.toLowerCase() === "location")?.[1]
+    : undefined;
 
   return {
-    url: response.url,
+    url: isUnfollowedRedirect
+      ? (meta.internalOptions.unnormalizedSourceURL ?? meta.url)
+      : response.url,
     html: rawBase64Only ? "" : response.body,
     rawBase64:
       wantsRawBase64 && rawBuffer !== undefined
@@ -489,6 +515,10 @@ export async function scrapeURLWithFetch(
         ? response.body
         : undefined,
     statusCode: response.status,
+    redirectLocation:
+      location === undefined
+        ? undefined
+        : URL.parse(location, response.url)?.href,
     contentType,
     etag: rawEtag || undefined,
 

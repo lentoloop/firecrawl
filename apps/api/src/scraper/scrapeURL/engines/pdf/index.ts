@@ -163,6 +163,7 @@ export async function scrapePDF(meta: Meta): Promise<EngineScrapeResult> {
         {
           headers: meta.options.headers,
           signal: meta.abort.asSignal(),
+          classifyTargetNetworkErrors: true,
         },
         PDF_DOWNLOAD_MAX_FILE_SIZE,
       ),
@@ -201,6 +202,7 @@ export async function scrapePDF(meta: Meta): Promise<EngineScrapeResult> {
             {
               headers: meta.options.headers,
               signal: meta.abort.asSignal(),
+              classifyTargetNetworkErrors: true,
             },
             PDF_DOWNLOAD_MAX_FILE_SIZE,
           ),

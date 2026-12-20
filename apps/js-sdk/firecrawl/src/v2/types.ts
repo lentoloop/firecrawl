@@ -367,6 +367,7 @@ export type ColorScheme = "light" | "dark";
 export type IncludeFrames = "auto" | boolean;
 
 export interface ScrapeOptions {
+  followRedirects?: boolean;
   formats?: FormatOption[];
   headers?: Record<string, string>;
   includeTags?: string[];

@@ -44,6 +44,7 @@ const mockRequestSchema = z.object({
   options: z.object({
     url: z.string(),
     method: z.string(),
+    followRedirects: z.literal(false).optional(),
     body: z.unknown().optional(),
     ignoreResponse: z.boolean().optional(),
     ignoreFailure: z.boolean().optional(),

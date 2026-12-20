@@ -13,6 +13,7 @@ import {
   MarkdownNotAvailableError,
   NoCachedDataError,
   NoEnginesLeftError,
+  SiteUnreachableError,
   PaywalledContentError,
   PDFAntibotError,
   PDFFetchProxyError,
@@ -397,6 +398,15 @@ describe("the wire form of every class", () => {
       "NoEnginesLeftError",
       () => new NoEnginesLeftError(["fetch", "playwright"]),
       { fallbackList: ["fetch", "playwright"] },
+    ],
+    [
+      "SCRAPE_SITE_UNREACHABLE",
+      "SiteUnreachableError",
+      () =>
+        new SiteUnreachableError(
+          "The target site could not be reached (connection refused).",
+        ),
+      {},
     ],
     [
       "SCRAPE_SSL_ERROR",

@@ -12,10 +12,10 @@ const defaultResolver: Resolver = (hostname) => lookup(hostname, { all: true });
  * unicast, or null if the host is empty, does not resolve, or has any
  * non-unicast address (private, loopback, link-local, IPv4-mapped IPv6, ...).
  */
-export const resolvePublicAddresses = async (
+const resolveTargetAddresses = async (
   hostname: string,
   resolve: Resolver = defaultResolver,
-): Promise<LookupAddress[] | null> => {
+): Promise<LookupAddress[] | 'dns-error' | null> => {
   const host = hostname.toLowerCase().replace(/\.$/, '');
   if (!host) return null;
 
@@ -28,21 +28,32 @@ export const resolvePublicAddresses = async (
   } else {
     try {
       addresses = await resolve(host);
-    } catch {
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return 'dns-error';
       return null;
     }
   }
-  if (
-    addresses.length === 0 ||
-    addresses.some((a) => IPAddr.parse(a.address).range() !== 'unicast')
-  ) {
+  if (addresses.length === 0) return 'dns-error';
+  if (addresses.some((a) => IPAddr.parse(a.address).range() !== 'unicast')) {
     return null;
   }
   return addresses;
 };
 
-export const isInternalHost = async (hostname: string): Promise<boolean> =>
-  (await resolvePublicAddresses(hostname)) === null;
+export const resolvePublicAddresses = async (
+  hostname: string,
+  resolve?: Resolver,
+): Promise<LookupAddress[] | null> => {
+  const result = await resolveTargetAddresses(hostname, resolve);
+  return result === 'dns-error' ? null : result;
+};
+
+export const getTargetAccess = async (hostname: string) => {
+  const result = await resolveTargetAddresses(hostname);
+  if (result === 'dns-error') return result;
+  return result === null ? 'blocked' : 'allowed';
+};
 
 /**
  * A `dns.lookup` replacement that answers only with addresses that were

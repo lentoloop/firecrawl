@@ -54,6 +54,7 @@ export interface EngineScrapeResult {
   rawBase64?: string;
   markdown?: string;
   statusCode: number;
+  redirectLocation?: string;
   error?: string;
 
   screenshot?: string;
@@ -225,6 +226,10 @@ const getFeaturePriority = (flag: FeatureFlag): number => {
 };
 
 function isEngineAllowedByPolicy(meta: Meta, engine: Engine): boolean {
+  if (meta.options.followRedirects === false && engine !== "fetch") {
+    return false;
+  }
+
   const registered = service.engines.get(engine);
 
   const extOptions = meta.options as Meta["options"] & {
@@ -353,6 +358,12 @@ export async function buildFallbackList(
 async function selectFallbackList(
   meta: Meta,
 ): Promise<Array<FallbackEngineEntry>> {
+  if (meta.options.followRedirects === false) {
+    return resolveCandidateEngines(meta, ["fetch"], new Map(), {
+      suppressUnsupportedWarnings: true,
+    });
+  }
+
   const extOptions = meta.options as Meta["options"] & {
     minAge?: number;
     lockdown?: boolean;

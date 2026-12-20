@@ -43,7 +43,10 @@ import {
 } from "../../lib/serp-url";
 import { resolveJobPriority } from "../../lib/limits";
 import type { Document } from "../../controllers/v2/types";
-import { getV2RequestSchemas } from "../../controllers/v2/types";
+import {
+  applyScrapeCachePolicy,
+  parseStoredScrapeOptions,
+} from "../../controllers/v2/types";
 import { hasFormatOfType } from "../../lib/format-utils";
 import { createWebhookSender, WebhookEvent } from "../webhook/index";
 import { startWebScraperPipeline } from "../../main/runWebScraper";
@@ -771,9 +774,7 @@ async function processJob(
                       mode: "single_urls" as const,
                       ctx: job.data.ctx,
                       team_id: sc.team_id,
-                      scrapeOptions: getV2RequestSchemas().scrapeOptions.parse(
-                        sc.scrapeOptions,
-                      ),
+                      scrapeOptions: parseStoredScrapeOptions(sc.scrapeOptions),
                       internalOptions: sc.internalOptions,
                       crawlerOptions: {
                         ...scCrawlerOptions,
@@ -1483,9 +1484,7 @@ async function processKickoffJob(
           ctx: job.data.ctx,
           team_id: job.data.team_id,
           crawlerOptions: job.data.crawlerOptions,
-          scrapeOptions: getV2RequestSchemas().scrapeOptions.parse(
-            job.data.scrapeOptions,
-          ),
+          scrapeOptions: parseStoredScrapeOptions(job.data.scrapeOptions),
           internalOptions: sc.internalOptions,
           origin: job.data.origin,
           integration: job.data.integration,
@@ -1980,7 +1979,10 @@ async function processJobWithTracing(
           try {
             result = await processJob({
               ...job,
-              data: job.data,
+              data: {
+                ...job.data,
+                scrapeOptions: applyScrapeCachePolicy(job.data.scrapeOptions),
+              },
             });
           } catch (error: unknown) {
             recordScrapeJobFinished(job.data.scrapeOptions, error);

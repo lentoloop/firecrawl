@@ -1,5 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  assert,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { createLogger } from "winston";
 import type { BaseScrapeOptions } from "../../controllers/v2/types";
+import {
+  crawlRequestSchema,
+  searchRequestSchema,
+} from "../../controllers/v2/types";
 import type { ScrapeJobData, ScrapeJobSingleUrls } from "../../types";
 import type { NuQJob } from "./nuq";
 
@@ -118,7 +131,7 @@ vi.mock("../../lib/concurrency-limit", () => ({
 }));
 
 vi.mock("../../scraper/scrapeURL/lib/cacheableLookup", () => ({
-  cacheableLookup: { install: vi.fn() },
+  cacheableLookup: { install: vi.fn(), lookup: vi.fn() },
 }));
 
 vi.mock("../../lib/crawl-redis", () => ({
@@ -193,7 +206,12 @@ vi.mock("../../controllers/v2/crawl-status", () => ({
 }));
 
 import { requestContext } from "../../lib/request-context";
-import type { CrawlFinished, HookHandlers } from "../../service/hooks";
+import { scrapeSearchResults } from "../../search/scrape";
+import type {
+  CrawlFinished,
+  HookHandlers,
+  ScrapeFinished,
+} from "../../service/hooks";
 import { createService, replaceService } from "../../service/service";
 import { finishCrawlSuper } from "./crawl-logic";
 import { processJobInternal } from "./scrape-worker";
@@ -264,7 +282,7 @@ const baseStoredCrawl = () => ({
   ctx: requestContext({ teamId: "team-1", zeroDataRetention: false }),
 });
 
-describe("crawl lifecycle hooks", () => {
+describe("scrape and crawl lifecycle hooks", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     replaceService(undefined);
@@ -339,6 +357,102 @@ describe("crawl lifecycle hooks", () => {
       job => job.data.url,
     );
     expect(queuedUrls).toEqual(["https://example.com/seeded-keep"]);
+  });
+
+  it.each([false, true])(
+    "publishes the scrape cache policy for a crawl with followRedirects=%s",
+    async followRedirects => {
+      const onFinished = vi.fn<(event: ScrapeFinished) => void>();
+      installHooks({ "scrape.finished": onFinished });
+
+      const crawl = crawlRequestSchema.parse({
+        url: "https://example.com/page",
+        scrapeOptions: { followRedirects },
+      });
+      mocks.getCrawl.mockResolvedValue({
+        ...baseStoredCrawl(),
+        originUrl: crawl.url,
+        scrapeOptions: crawl.scrapeOptions,
+      });
+      mocks.startWebScraperPipeline.mockResolvedValue({
+        success: true,
+        document: {
+          metadata: {
+            url: crawl.url,
+            statusCode: followRedirects ? 200 : 308,
+            proxyUsed: "basic",
+          },
+        },
+      });
+      await processJobInternal(
+        makeNuqJob("kickoff-cache-policy", {
+          mode: "kickoff",
+          url: crawl.url,
+          crawl_id: "crawl-cache-policy",
+          team_id: "team-1",
+          zeroDataRetention: false,
+          origin: "api",
+          v1: true,
+          apiKeyId: null,
+          crawlerOptions: { limit: 100 },
+          scrapeOptions: crawl.scrapeOptions,
+        }),
+      );
+
+      expect(mocks.addScrapeJob).toHaveBeenCalledOnce();
+      const [data] = mocks.addScrapeJob.mock.calls[0];
+      if (!followRedirects) {
+        expect(data.scrapeOptions).toMatchObject({ storeInCache: false });
+      }
+      // Simulate a scrape job queued before the request parser applied the policy.
+      const options = { ...data.scrapeOptions, storeInCache: true };
+      await processJobInternal(
+        makeNuqJob("scrape-cache-policy", { ...data, scrapeOptions: options }),
+      );
+
+      expect(onFinished).toHaveBeenCalledOnce();
+      expect(onFinished.mock.calls[0][0]).toMatchObject({
+        kind: "crawl",
+        options: { followRedirects, storeInCache: followRedirects },
+        document: { metadata: { statusCode: followRedirects ? 200 : 308 } },
+      });
+    },
+  );
+
+  it("disables cache writes on completion of a no-follow search scrape", async () => {
+    const onFinished = vi.fn<(event: ScrapeFinished) => void>();
+    installHooks({ "scrape.finished": onFinished });
+
+    const search = searchRequestSchema.parse({
+      query: "example",
+      scrapeOptions: { formats: ["rawHtml"], followRedirects: false },
+    });
+    assert(search.scrapeOptions);
+    expect(search.scrapeOptions).toMatchObject({ storeInCache: false });
+    const url = "https://example.com/page";
+    mocks.startWebScraperPipeline.mockResolvedValue({
+      success: true,
+      document: { metadata: { url, statusCode: 308, proxyUsed: "basic" } },
+    });
+
+    await scrapeSearchResults(
+      [{ url, title: "Example", description: "Example result" }],
+      {
+        teamId: "team-1",
+        origin: "api",
+        apiKeyId: null,
+        timeout: search.timeout,
+        scrapeOptions: search.scrapeOptions,
+      },
+      createLogger({ silent: true }),
+      null,
+    );
+
+    expect(onFinished).toHaveBeenCalledOnce();
+    expect(onFinished.mock.calls[0][0]).toMatchObject({
+      options: { followRedirects: false, storeInCache: false },
+      document: { metadata: { statusCode: 308 } },
+    });
   });
 
   it("transforms sitemap links through crawl.links with sitemapUrl as from", async () => {
