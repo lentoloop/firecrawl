@@ -18,6 +18,7 @@ export interface ErrorCodes {
   MAP_TIMEOUT: true;
   UNKNOWN_ERROR: true;
   SCRAPE_ALL_ENGINES_FAILED: true;
+  SCRAPE_SITE_UNREACHABLE: true;
   SCRAPE_SSL_ERROR: true;
   SCRAPE_SITE_ERROR: true;
   SCRAPE_PROXY_SELECTION_ERROR: true;
@@ -111,6 +112,7 @@ export const ERROR_CODE_FAULT_DOMAIN: Readonly<Record<ErrorCode, FaultDomain>> =
     MAP_TIMEOUT: "platform_error",
     UNKNOWN_ERROR: "platform_error",
     SCRAPE_ALL_ENGINES_FAILED: "target_blocked",
+    SCRAPE_SITE_UNREACHABLE: "target_blocked",
     SCRAPE_SSL_ERROR: "target_blocked",
     SCRAPE_SITE_ERROR: "target_blocked",
     SCRAPE_PROXY_SELECTION_ERROR: "platform_error",

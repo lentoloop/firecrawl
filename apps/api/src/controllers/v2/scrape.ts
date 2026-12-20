@@ -46,6 +46,7 @@ const AGENT_INTEROP_CONCURRENCY_BOOST = 3;
 
 type ScrapeOptionsWithCache = ScrapeRequest & {
   maxAge?: number;
+  storeInCache?: boolean;
 };
 
 const rawUrlBodySchema = z.object({ url: z.string() });
@@ -292,6 +293,9 @@ export async function scrapeController(
                 const threatProtection = contextThreatProtection(ctx);
                 const jobScrapeOptions: ScrapeOptionsWithCache = {
                   ...req.body,
+                  ...(req.body.followRedirects === false && {
+                    storeInCache: false,
+                  }),
                 };
                 if (readBooleanField(req.body, "__experimental_cache")) {
                   const parsedMaxAge = maxAgeBodySchema.safeParse(req.body);

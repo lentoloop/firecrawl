@@ -8,8 +8,10 @@ import {
   type BrowserContextOptions,
   type CDPSession,
   devices,
+  errors,
   Route,
   Request as PlaywrightRequest,
+  type Response as PlaywrightResponse,
   Page,
 } from 'playwright';
 import dotenv from 'dotenv';
@@ -32,7 +34,7 @@ import {
 } from './helpers/screenshots';
 import { Server } from 'proxy-chain';
 import { mountSessions } from './helpers/sessions';
-import { isInternalHost, ssrfPrepareRequest } from './helpers/ssrf';
+import { getTargetAccess, ssrfPrepareRequest } from './helpers/ssrf';
 import {
   stealthEnabled,
   ProxyRotation,
@@ -61,6 +63,26 @@ const PROXY_USERNAME = process.env.PROXY_USERNAME || null;
 const PROXY_PASSWORD = process.env.PROXY_PASSWORD || null;
 
 class ProxyConnectionError extends Error {}
+class TargetNetworkError extends Error {}
+
+const navigationNetworkErrors = new Map([
+  ['ERR_NAME_NOT_RESOLVED', 'DNS resolution failed'],
+  ['ERR_CONNECTION_REFUSED', 'connection refused'],
+  ['ERR_CONNECTION_RESET', 'connection reset'],
+  ['ERR_CONNECTION_CLOSED', 'connection closed'],
+  ['ERR_EMPTY_RESPONSE', 'connection closed'],
+  ['ERR_ADDRESS_UNREACHABLE', 'host unreachable'],
+  ['ERR_CONNECTION_TIMED_OUT', 'connect timeout'],
+  ['ERR_TIMED_OUT', 'response timeout'],
+  ['ERR_TUNNEL_CONNECTION_FAILED', 'tunnel connection failed'],
+]);
+
+// The direct local proxy emits these responses before an origin sends headers.
+const directProxyNetworkErrors = new Map([
+  [594, { body: 'Connection Refused', reason: 'connection refused' }],
+  [595, { body: 'Connection Reset', reason: 'connection reset' }],
+  [596, { body: 'Broken Pipe', reason: 'connection closed' }],
+]);
 
 class InsecureConnectionError extends Error {
   constructor(
@@ -85,11 +107,17 @@ const assertSafeTargetUrl = async (urlString: string): Promise<void> => {
       `unsupported protocol "${parsedUrl.protocol}"`,
     );
   }
-  if (!ALLOW_LOCAL_WEBHOOKS && (await isInternalHost(parsedUrl.hostname))) {
-    throw new InsecureConnectionError(
-      urlString,
-      'resolves to a private/internal address',
-    );
+  if (!ALLOW_LOCAL_WEBHOOKS) {
+    const access = await getTargetAccess(parsedUrl.hostname);
+    if (access === 'dns-error') {
+      throw new TargetNetworkError('DNS resolution failed');
+    }
+    if (access === 'blocked') {
+      throw new InsecureConnectionError(
+        urlString,
+        'resolves to a private/internal address',
+      );
+    }
   }
 };
 
@@ -157,6 +185,7 @@ const ssrfProxyPortFor = (upstream: string): Promise<number> => {
 
 type ContextSecurityState = {
   blockedNavigationRequestUrl: string | null;
+  navigationNetworkError?: TargetNetworkError;
 };
 class Semaphore {
   private permits: number;
@@ -292,6 +321,15 @@ const createContext = async (
       try {
         await assertSafeTargetUrl(requestUrlString);
       } catch (error) {
+        if (error instanceof TargetNetworkError) {
+          if (request.isNavigationRequest()) {
+            securityState.blockedNavigationRequestUrl = requestUrlString;
+            if (!request.frame().parentFrame()) {
+              securityState.navigationNetworkError = error;
+            }
+          }
+          return route.abort('namenotresolved');
+        }
         if (error instanceof InsecureConnectionError) {
           if (request.isNavigationRequest()) {
             securityState.blockedNavigationRequestUrl = requestUrlString;
@@ -433,10 +471,21 @@ const scrapePage = async (
   );
   const session = await page.context().newCDPSession(page);
   const currentDocument = await trackDocuments(session);
+  let receivedNavigationResponse = false;
+  const onResponse = (response: PlaywrightResponse) => {
+    const request = response.request();
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      receivedNavigationResponse = true;
+    }
+  };
+  page.on('response', onResponse);
   let navigationResponse: Awaited<ReturnType<Page['goto']>>;
   try {
     navigationResponse = await page.goto(url, { waitUntil, timeout });
   } catch (error) {
+    if (securityState.navigationNetworkError) {
+      throw securityState.navigationNetworkError;
+    }
     if (securityState.blockedNavigationRequestUrl) {
       throw new InsecureConnectionError(
         securityState.blockedNavigationRequestUrl,
@@ -450,7 +499,18 @@ const scrapePage = async (
     ) {
       throw new ProxyConnectionError();
     }
+    if (!usesUpstreamProxy && error instanceof Error) {
+      const code = /^page\.goto: net::(ERR_[A-Z_]+)\b/.exec(error.message)?.[1];
+      const reason =
+        code === undefined ? undefined : navigationNetworkErrors.get(code);
+      if (reason !== undefined) throw new TargetNetworkError(reason);
+      if (error instanceof errors.TimeoutError && !receivedNavigationResponse) {
+        throw new TargetNetworkError('response timeout');
+      }
+    }
     throw error;
+  } finally {
+    page.off('response', onResponse);
   }
 
   // proxy-chain reports upstream proxy failures (DNS, refused or reset
@@ -466,6 +526,18 @@ const scrapePage = async (
     (await navigationResponse.text()).length < 200
   ) {
     throw new ProxyConnectionError();
+  }
+
+  if (!usesUpstreamProxy && navigationResponse) {
+    const failure = directProxyNetworkErrors.get(navigationResponse.status());
+    if (
+      failure &&
+      navigationResponse.headers()['content-type'] ===
+        'text/plain; charset=utf-8' &&
+      (await navigationResponse.text()) === failure.body
+    ) {
+      throw new TargetNetworkError(failure.reason);
+    }
   }
 
   if (waitAfterLoad > 0) {
@@ -609,6 +681,9 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
   try {
     await assertSafeTargetUrl(url);
   } catch (error) {
+    if (error instanceof TargetNetworkError) {
+      return res.json({ targetNetworkError: error.message });
+    }
     if (error instanceof InsecureConnectionError) {
       return res.json({
         content: '',
@@ -835,6 +910,9 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
     });
   } catch (error) {
     if (res.destroyed) return;
+    if (error instanceof TargetNetworkError) {
+      return res.json({ targetNetworkError: error.message });
+    }
     if (error instanceof BrowserActionError) {
       return res.json({ actionError: error.message, proxyUsed });
     }

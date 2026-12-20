@@ -26,6 +26,7 @@ const KNOWN_PROXIES = new Set(["basic", "auto", "enhanced"]);
 
 const KNOWN_ERROR_RESULTS = new Set([
   "SCRAPE_ALL_ENGINES_FAILED",
+  "SCRAPE_SITE_UNREACHABLE",
   "SCRAPE_TIMEOUT",
   "SCRAPE_SITE_ERROR",
   "SCRAPE_SSL_ERROR",

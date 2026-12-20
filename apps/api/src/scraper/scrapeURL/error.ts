@@ -20,6 +20,18 @@ export class EngineError extends Error {
   }
 }
 
+export class EngineNetworkError extends EngineError {
+  constructor(
+    reason: string,
+    options?: ErrorOptions & { unconfirmed?: boolean },
+  ) {
+    super(reason, options);
+    this.unconfirmed = options?.unconfirmed === true;
+  }
+
+  readonly unconfirmed: boolean;
+}
+
 export class LlmNotConfiguredError extends TransportableError {
   static readonly codes: ReadonlyArray<ErrorCode> = ["LLM_NOT_CONFIGURED"];
 
@@ -170,6 +182,27 @@ export class NoEnginesLeftError extends TransportableError {
     const x = new NoEnginesLeftError(data.fallbackList);
     x.stack = data.stack;
     return x;
+  }
+}
+
+export class SiteUnreachableError extends TransportableError {
+  static readonly codes: ReadonlyArray<ErrorCode> = ["SCRAPE_SITE_UNREACHABLE"];
+
+  constructor(message: string) {
+    super("SCRAPE_SITE_UNREACHABLE", message);
+  }
+
+  get httpStatus(): number {
+    return 502;
+  }
+
+  static deserialize(
+    _: ErrorCode,
+    data: ReturnType<typeof this.prototype.serialize>,
+  ) {
+    const error = new SiteUnreachableError(data.message);
+    error.stack = data.stack;
+    return error;
   }
 }
 

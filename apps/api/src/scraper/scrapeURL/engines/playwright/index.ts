@@ -4,7 +4,11 @@ import { calculateTotalWaitTime } from "../../../../controllers/v2/types";
 import { hasFormatOfType } from "../../../../lib/format-utils";
 import type { EngineScrapeResult } from "..";
 import type { Meta } from "../..";
-import { ActionError, ProxySelectionError } from "../../error";
+import {
+  ActionError,
+  EngineNetworkError,
+  ProxySelectionError,
+} from "../../error";
 import { robustFetch } from "../../lib/fetch";
 import { getInnerJson } from "@mendable/firecrawl-rs";
 import {
@@ -15,6 +19,7 @@ import {
 const proxyUsed = z.enum(["basic", "stealth"]).optional();
 
 const playwrightResponse = z.union([
+  z.object({ targetNetworkError: z.string().min(1) }),
   z.object({ actionError: z.string(), proxyUsed }),
   z.object({
     proxyUsed,
@@ -128,6 +133,13 @@ export async function scrapeURLWithPlaywright(
       throw new ProxySelectionError(STEALTH_DISABLED_ON_SERVICE);
     }
     throw error;
+  }
+
+  if ("targetNetworkError" in response) {
+    throw new EngineNetworkError(response.targetNetworkError, {
+      // A direct tunnel error alone does not prove the origin was unreachable.
+      unconfirmed: response.targetNetworkError === "tunnel connection failed",
+    });
   }
 
   if ("proxyError" in response) {
