@@ -8,6 +8,7 @@ import {
 } from "../../lib/otel-tracer";
 
 import {
+  applyScrapeCachePolicy,
   applyScrapeOptionsDefaults,
   scrapeOptions,
 } from "../../controllers/v2/types";
@@ -586,10 +587,9 @@ async function buildMetaObject(
     }
   }
 
-  const effectiveOptions = applyScrapeOptionsDefaults({
-    ...options,
-    ...(options.followRedirects === false && { storeInCache: false }),
-  });
+  const effectiveOptions = applyScrapeOptionsDefaults(
+    applyScrapeCachePolicy(options),
+  );
   // Image OCR follows the parsers option: on by default, off when the caller
   // sends a list without `image`. A parse upload of an image is a request to
   // parse that file, so it counts regardless. The deployment switch sits

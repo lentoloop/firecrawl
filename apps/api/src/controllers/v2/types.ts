@@ -1046,6 +1046,15 @@ export const waitForRefineOpts = {
   path: ["waitFor"],
 };
 
+// Page cache entries are shared with scrapes that follow redirects.
+export function applyScrapeCachePolicy<T extends { followRedirects?: boolean }>(
+  options: T,
+) {
+  return options.followRedirects === false
+    ? { ...options, storeInCache: false }
+    : options;
+}
+
 // Static-IP egress exists only on the basic tier; "auto" would retry blocked
 // pages through stealth exits outside the range the customer allowlisted.
 export const applyScrapeOptionsDefaults = <T extends ScrapeOptionsBase>(
