@@ -94,7 +94,10 @@ class InsecureConnectionError extends Error {
   }
 }
 
-const assertSafeTargetUrl = async (urlString: string): Promise<void> => {
+const assertSafeTargetUrl = async (
+  urlString: string,
+  checkDns = !ALLOW_LOCAL_WEBHOOKS,
+): Promise<void> => {
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(urlString);
@@ -107,12 +110,12 @@ const assertSafeTargetUrl = async (urlString: string): Promise<void> => {
       `unsupported protocol "${parsedUrl.protocol}"`,
     );
   }
-  if (!ALLOW_LOCAL_WEBHOOKS) {
+  if (checkDns) {
     const access = await getTargetAccess(parsedUrl.hostname);
     if (access === 'dns-error') {
       throw new TargetNetworkError('DNS resolution failed');
     }
-    if (access === 'blocked') {
+    if (!ALLOW_LOCAL_WEBHOOKS && access === 'blocked') {
       throw new InsecureConnectionError(
         urlString,
         'resolves to a private/internal address',
@@ -732,6 +735,10 @@ app.post(['/scrape', '/scrape/stealth'], async (req: Request, res: Response) => 
         ? selectRequestProxy(PROXY_SERVER, stealth ? stealthProxies : undefined)
         : { stealthUpstream: undefined, usesUpstreamProxy: true };
     if (stealthUpstream) proxyMetadata = { proxySelection: 'stealth' };
+    if (ALLOW_LOCAL_WEBHOOKS && !usesUpstreamProxy) {
+      // Direct HTTP proxying can turn a DNS failure into a synthetic 404.
+      await assertSafeTargetUrl(url, true);
+    }
 
     const getHeader = (name: string) =>
       Object.entries(headers ?? {}).find(

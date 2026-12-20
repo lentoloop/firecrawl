@@ -4,6 +4,7 @@ import { createWriteStream, promises as fs } from "node:fs";
 import {
   DNSResolutionError,
   EngineError,
+  EngineNetworkError,
   SiteError,
   SSLError,
   UnsupportedFileError,
@@ -18,6 +19,55 @@ import type {
 } from "undici";
 import { getSecureDispatcher, TLS_CERT_ERROR_CODES } from "./safeFetch";
 import { logger } from "../../../../lib/logger";
+import { config } from "../../../../config";
+
+const networkCauses = new Map([
+  ["ENOTFOUND", "DNS resolution failed"],
+  ["EAI_AGAIN", "DNS resolution failed"],
+  ["ECONNREFUSED", "connection refused"],
+  ["ECONNRESET", "connection reset"],
+  ["EPIPE", "connection closed"],
+  ["UND_ERR_SOCKET", "connection closed"],
+  ["EHOSTUNREACH", "host unreachable"],
+  ["ENETUNREACH", "network unreachable"],
+  ["ETIMEDOUT", "connection timed out"],
+  ["UND_ERR_CONNECT_TIMEOUT", "connect timeout"],
+  ["UND_ERR_HEADERS_TIMEOUT", "response headers timeout"],
+  ["UND_ERR_BODY_TIMEOUT", "response body timeout"],
+]);
+
+function getNetworkCause(
+  error: unknown,
+  remainingDepth = 6,
+): string | undefined {
+  if (!(error instanceof Error) || remainingDepth === 0) return undefined;
+  if (error instanceof AggregateError) {
+    const reasons = error.errors.map(item =>
+      getNetworkCause(item, remainingDepth - 1),
+    );
+    if (reasons.length > 0 && reasons.every(reason => reason !== undefined)) {
+      return [...new Set(reasons)].join(", ");
+    }
+    return undefined;
+  }
+
+  const reason =
+    "code" in error && typeof error.code === "string"
+      ? networkCauses.get(error.code)
+      : undefined;
+  return reason ?? getNetworkCause(error.cause, remainingDepth - 1);
+}
+
+export function getDirectFetchNetworkError(
+  error: unknown,
+): EngineNetworkError | undefined {
+  // A socket or DNS failure while using a proxy can belong to the proxy.
+  if (config.PROXY_SERVER) return undefined;
+  const reason = getNetworkCause(error);
+  return reason === undefined
+    ? undefined
+    : new EngineNetworkError(reason, { cause: error });
+}
 
 /**
  * Matches undici ProxyAgent tunnel failures: the proxy's CONNECT response was
@@ -219,10 +269,14 @@ interface StreamReadStep {
   value?: unknown;
 }
 
+type FileRequestInit = UndiciRequestInit & {
+  classifyTargetNetworkErrors?: boolean;
+};
+
 export async function fetchFileToBuffer(
   url: string,
   skipTlsVerification: boolean = false,
-  init?: UndiciRequestInit,
+  { classifyTargetNetworkErrors, ...init }: FileRequestInit = {},
   maxSize?: number,
 ): Promise<{
   response: UndiciResponse;
@@ -270,6 +324,10 @@ export async function fetchFileToBuffer(
     if (error instanceof UnsupportedFileError) {
       throw error;
     }
+    if (classifyTargetNetworkErrors) {
+      const networkError = getDirectFetchNetworkError(error);
+      if (networkError) throw networkError;
+    }
     const mapped = mapUndiciError(url, skipTlsVerification, error);
     if (mapped !== null) {
       throw mapped;
@@ -282,7 +340,7 @@ export async function downloadFile(
   id: string,
   url: string,
   skipTlsVerification: boolean = false,
-  init?: UndiciRequestInit,
+  { classifyTargetNetworkErrors, ...init }: FileRequestInit = {},
   maxSize?: number,
 ): Promise<{
   response: UndiciResponse;
@@ -316,11 +374,15 @@ export async function downloadFile(
 
     await body
       .pipeTo(Writable.toWeb(tempFileWrite), {
-        signal: init?.signal || undefined,
+        signal: init.signal || undefined,
       })
       .catch((error: unknown) => {
         if (error instanceof UnsupportedFileError) {
           throw error;
+        }
+        if (classifyTargetNetworkErrors) {
+          const networkError = getDirectFetchNetworkError(error);
+          if (networkError) throw networkError;
         }
         throw new EngineError("Failed to write to temp file", {
           cause: { error },
@@ -333,8 +395,15 @@ export async function downloadFile(
     };
   } catch (error: unknown) {
     shouldCleanup = true;
-    if (error instanceof UnsupportedFileError) {
+    if (
+      error instanceof UnsupportedFileError ||
+      error instanceof EngineNetworkError
+    ) {
       throw error;
+    }
+    if (classifyTargetNetworkErrors) {
+      const networkError = getDirectFetchNetworkError(error);
+      if (networkError) throw networkError;
     }
     const mapped = mapUndiciError(url, skipTlsVerification, error);
     if (mapped !== null) {

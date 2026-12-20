@@ -126,9 +126,9 @@ describeIf(TEST_SELF_HOST && ALLOW_TEST_SUITE_WEBSITE && !HAS_FIRE_ENGINE)(
       scrapeTimeout,
     );
 
-    it(
-      "reports a refused connection as an unreachable site",
-      async () => {
+    it.each(["/", "/file.pdf", "/file.docx"])(
+      "reports a refused connection to %s as an unreachable site",
+      async path => {
         const closedServer = createServer();
         const listening = once(closedServer, "listening");
         closedServer.listen(0, "127.0.0.1");
@@ -142,7 +142,10 @@ describeIf(TEST_SELF_HOST && ALLOW_TEST_SUITE_WEBSITE && !HAS_FIRE_ENGINE)(
         await closed;
 
         const response = await scrapeRaw(
-          { url: `http://127.0.0.1:${address.port}/`, formats: ["rawHtml"] },
+          {
+            url: `http://127.0.0.1:${address.port}${path}`,
+            formats: ["rawHtml"],
+          },
           identity,
         );
 

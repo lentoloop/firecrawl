@@ -94,6 +94,7 @@ export async function scrapeDocument(meta: Meta): Promise<EngineScrapeResult> {
           {
             headers: meta.options.headers,
             signal: meta.abort.asSignal(),
+            classifyTargetNetworkErrors: true,
           },
           wantsRawBase64 ? PDF_DOWNLOAD_MAX_FILE_SIZE : undefined,
         ),
