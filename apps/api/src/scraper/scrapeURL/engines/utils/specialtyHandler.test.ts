@@ -25,13 +25,18 @@ const PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   Buffer.alloc(64),
 ]);
-// JPEG 2000 signature box: a real image format none of the parsers open.
+// JPEG 2000 signature box.
 const JP2 = Buffer.concat([
   Buffer.from([
     0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20, 0x0d, 0x0a, 0x87, 0x0a,
   ]),
   Buffer.alloc(64),
 ]);
+// A complete 1x1 Quite OK Image (QOI), which no specialty parser supports.
+const QOI = Buffer.from(
+  "716f696600000001000000010400ff000000000000000000000001",
+  "hex",
+);
 
 const DOWNLOAD_URL = "https://example.com/collection/items/42/download";
 
@@ -194,22 +199,44 @@ describe("specialtyScrapeCheck: the bytes decide when the header does not", () =
     expect(word.documentPrefetch?.filePath).toMatch(/\.doc$/);
   });
 
-  it("still sends a real raster image to OCR before sniffing for documents", async () => {
-    const gate = ocrGate();
-    const handoff = await expectHandoff(
+  it.each([
+    { bytes: PNG, contentType: "image/png" },
+    { bytes: JP2, contentType: "image/jp2" },
+  ])(
+    "hands $contentType bytes to OCR when enabled",
+    async ({ bytes, contentType }) => {
+      const gate = ocrGate();
+      const handoff = await expectHandoff(
+        specialtyScrapeCheck(
+          logger,
+          { "content-type": "image/jp2" },
+          download(bytes),
+          undefined,
+          undefined,
+          gate,
+        ),
+      );
+
+      expect(handoff.featureFlags).toEqual(["image"]);
+      expect(handoff.imagePrefetch).toMatchObject({ contentType });
+      expect(handoff.pdfPrefetch).toBeUndefined();
+      expect(gate).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("rejects JPEG 2000 when OCR is disabled", async () => {
+    const gate = vi.fn(async () => false);
+    const message = await expectUnsupported(
       specialtyScrapeCheck(
         logger,
         { "content-type": "image/jp2" },
-        download(PNG),
+        download(JP2),
         undefined,
         undefined,
         gate,
       ),
     );
-
-    expect(handoff.featureFlags).toEqual(["image"]);
-    expect(handoff.imagePrefetch).toMatchObject({ contentType: "image/png" });
-    expect(handoff.pdfPrefetch).toBeUndefined();
+    expect(message).toContain("image/jp2");
     expect(gate).toHaveBeenCalledTimes(1);
   });
 
@@ -219,7 +246,7 @@ describe("specialtyScrapeCheck: the bytes decide when the header does not", () =
       specialtyScrapeCheck(
         logger,
         { "content-type": "image/jp2" },
-        download(JP2),
+        download(QOI),
         undefined,
         undefined,
         gate,
