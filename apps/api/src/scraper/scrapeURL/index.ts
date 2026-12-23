@@ -87,6 +87,8 @@ import {
 } from "../../lib/error";
 import { htmlTransform } from "./lib/removeUnwantedElements";
 import { rewriteUrl } from "./lib/rewriteUrl";
+import { isChallengePage } from "./lib/challengePage";
+import { InsecureConnectionError } from "./engines/utils/safeFetch";
 import {
   DOCUMENT_EXTENSIONS,
   documentContentTypeFromExtension,
@@ -287,6 +289,9 @@ export type Meta = {
   firePdfCacheKey?: { current?: string };
   abortHandle?: NodeJS.Timeout;
   threatDecisions: Array<unknown>;
+  /** Which attempt of a proxy auto scrape is running, and when its engines
+   * must stop. Undefined when a failure cannot lead to a stealth retry. */
+  stealthFallback?: { phase: "basic" | "stealth"; deadline: AbortInstance };
 };
 
 function buildFeatureFlags(
@@ -821,7 +826,7 @@ async function scrapeURLLoopIterInner(
   snipeAbort: AbortInstance,
   onStatusCode: (statusCode: number) => void,
 ): Promise<EngineScrapeResult> {
-  const abort = meta.abort.child(snipeAbort);
+  const abort = meta.abort.child(snipeAbort, meta.stealthFallback?.deadline);
   try {
     const engineResult = await scrapeURLWithEngine(
       {
@@ -995,7 +1000,168 @@ class WrappedEngineError extends Error {
   }
 }
 
-async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
+// Ends the basic attempt of a proxy auto scrape so it can be retried in stealth
+// mode. Carries what the caller gets if the retry fails as well.
+class BasicAttemptFailed extends Error {
+  name = "BasicAttemptFailed";
+  readonly endsEngineLoop = true;
+
+  constructor(readonly outcome: EngineScrapeResultWithContext | Error) {
+    super("Basic attempt failed");
+  }
+}
+
+// A basic 401, 403 or 429 never gets here: it adds the stealthProxy feature.
+function looksBlocked({ statusCode, html }: EngineScrapeResult): boolean {
+  return (
+    statusCode >= 500 ||
+    [401, 403, 429].includes(statusCode) ||
+    isChallengePage(html)
+  );
+}
+
+// Failures that a different browser cannot fix.
+const futileNetworkCauses =
+  /DNS resolution failed|connection refused|unreachable|tunnel connection failed/;
+
+function isWorthStealthRetry(error: unknown): boolean {
+  if (error instanceof EngineNetworkError) {
+    return !futileNetworkCauses.test(error.message);
+  }
+  return !(error instanceof InsecureConnectionError);
+}
+
+// Time one stealth browser attempt may take, including requested waits.
+const stealthAttemptTime = (meta: Meta) =>
+  getEngineMaxReasonableTime(meta, "playwright");
+// The Playwright service gives a page 15s by default, so less is not worth
+// starting. stealthAttemptTime allows 30s on top of the requested waits.
+const minStealthAttemptTime = (meta: Meta) => stealthAttemptTime(meta) - 15_000;
+// Left for transforming the basic result when the stealth attempt runs long.
+const STEALTH_FALLBACK_MARGIN_MS = 3_000;
+
+function canRetryInStealth(meta: Meta): boolean {
+  return (
+    !!config.PLAYWRIGHT_STEALTH &&
+    service.engines.get("playwright") !== undefined &&
+    meta.options.proxy === "auto" &&
+    meta.options.followRedirects !== false &&
+    !getOptionLockdown(meta.options) &&
+    // Forced engines include the internal robots.txt and sitemap fetches.
+    meta.internalOptions.forceEngine === undefined &&
+    // Actions can submit forms, so a failed run must not repeat them.
+    !meta.featureFlags.has("actions") &&
+    !meta.featureFlags.has("stealthProxy") &&
+    // The file is already here; only parsing is left.
+    !meta.pdfPrefetch &&
+    !meta.documentPrefetch &&
+    !meta.imagePrefetch &&
+    !meta.fetchPrefetch
+  );
+}
+
+// Runs the engine loop with its engines limited to `ms`.
+async function runPhase(
+  meta: Meta,
+  phase: "basic" | "stealth",
+  ms: number | undefined,
+): Promise<ScrapeUrlResponse> {
+  const controller = new AbortController();
+  const timer =
+    ms === undefined ? undefined : setTimeout(() => controller.abort(), ms);
+  meta.stealthFallback = {
+    phase,
+    deadline: {
+      signal: controller.signal,
+      tier: "engine",
+      throwable: () => new ScrapeJobTimeoutError(),
+    },
+  };
+  try {
+    return await scrapeURLLoop(meta);
+  } finally {
+    clearTimeout(timer);
+    meta.stealthFallback = undefined;
+  }
+}
+
+/**
+ * With proxy auto, retries a failed basic scrape once in stealth mode. When
+ * that fails too, the caller gets the outcome of the basic attempt.
+ */
+async function scrapeURLWithStealthFallback(
+  meta: Meta,
+): Promise<ScrapeUrlResponse> {
+  if (!canRetryInStealth(meta)) {
+    return scrapeURLLoop(meta);
+  }
+
+  const total = meta.abort.scrapeTimeout();
+  const reserve = stealthAttemptTime(meta) + STEALTH_FALLBACK_MARGIN_MS;
+  let outcome: BasicAttemptFailed["outcome"];
+  try {
+    // A hanging site would otherwise use up the whole timeout. Hold time back
+    // only when the basic attempt keeps at least as much.
+    return await runPhase(
+      meta,
+      "basic",
+      total !== undefined && total >= 2 * reserve ? total - reserve : undefined,
+    );
+  } catch (error: unknown) {
+    if (!(error instanceof BasicAttemptFailed)) throw error;
+    outcome = error.outcome;
+  }
+
+  const finishBasic = () => {
+    if (outcome instanceof Error) throw outcome;
+    return scrapeURLLoop(meta, outcome);
+  };
+
+  const available =
+    (meta.abort.scrapeTimeout() ?? Infinity) - STEALTH_FALLBACK_MARGIN_MS;
+  if (available < minStealthAttemptTime(meta)) {
+    return finishBasic();
+  }
+
+  meta.logger.info("Basic scrape failed; retrying in stealth mode.", {
+    statusCode:
+      outcome instanceof Error ? undefined : outcome.result.statusCode,
+    error: outcome instanceof Error ? outcome : undefined,
+  });
+  const basicFlags = meta.featureFlags;
+  meta.featureFlags = new Set([...basicFlags, "stealthProxy"]);
+  // Fast mode would rule the browser out.
+  meta.featureFlags.delete("useFastMode");
+  try {
+    return await runPhase(
+      meta,
+      "stealth",
+      Math.min(available, stealthAttemptTime(meta)),
+    );
+  } catch (error: unknown) {
+    if (
+      !(
+        error instanceof NoEnginesLeftError ||
+        error instanceof SiteUnreachableError ||
+        error instanceof ProxySelectionError
+      )
+    ) {
+      throw error;
+    }
+    meta.abort.throwIfAborted();
+    meta.logger.warn("Stealth retry failed; using the basic outcome.", {
+      error,
+    });
+    meta.featureFlags = basicFlags;
+    return finishBasic();
+  }
+}
+
+/** `replay` skips the engines and builds the response from a result in hand. */
+async function scrapeURLLoop(
+  meta: Meta,
+  replay?: EngineScrapeResultWithContext,
+): Promise<ScrapeUrlResponse> {
   return withSpan("scrape.engine_loop", async span => {
     meta.logger.info(
       `Scraping URL ${JSON.stringify(meta.rewrittenUrl ?? meta.url)}...`,
@@ -1059,15 +1225,17 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
       promise: Promise<EngineScrapeResultWithContext>;
     };
 
-    const remainingEngines = [...fallbackList];
+    const remainingEngines = replay ? [] : [...fallbackList];
     let enginePromises: Array<EngineBundlePromise> = [];
     const enginesAttempted: Array<Engine> = [];
     const networkFailures: EngineNetworkError[] = [];
     let otherFailure = false;
+    let timedOut = false;
+    let worthStealthRetry = true;
 
     meta.abort.throwIfAborted();
 
-    let result: EngineScrapeResultWithContext | null = null;
+    let result: EngineScrapeResultWithContext | null = replay ?? null;
 
     try {
       while (remainingEngines.length > 0) {
@@ -1106,7 +1274,7 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
           unsupportedFeatures,
           promise: (async () => {
             try {
-              return {
+              const candidate: EngineScrapeResultWithContext = {
                 engine,
                 unsupportedFeatures,
                 result: await scrapeURLLoopIter(
@@ -1116,6 +1284,16 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
                   snipeAbort,
                 ),
               };
+              if (
+                meta.stealthFallback &&
+                !isCacheEngine(engine) &&
+                looksBlocked(candidate.result)
+              ) {
+                throw meta.stealthFallback.phase === "basic"
+                  ? new BasicAttemptFailed(candidate)
+                  : new EngineUnsuccessfulError(engine);
+              }
+              return candidate;
             } catch (error: unknown) {
               throw new WrappedEngineError(engine, error);
             }
@@ -1174,6 +1352,9 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
                 throw new NoEnginesLeftError(enginesAttempted);
               }
               const hooks = scrapeHooks();
+              worthStealthRetry &&= isWorthStealthRetry(error.error);
+              timedOut ||=
+                meta.stealthFallback?.deadline.signal.aborted === true;
               if (error.error instanceof EngineNetworkError) {
                 networkFailures.push(error.error);
               } else if (
@@ -1372,12 +1553,20 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
           .filter(error => !error.unconfirmed)
           .map(error => error.message),
       );
-      if (!otherFailure && networkCauses.size > 0) {
-        throw new SiteUnreachableError(
+      let failure: Error;
+      if (timedOut && meta.stealthFallback?.phase === "basic") {
+        failure = new ScrapeJobTimeoutError();
+      } else if (!otherFailure && networkCauses.size > 0) {
+        failure = new SiteUnreachableError(
           `The target site could not be reached (${[...networkCauses].join("; ")}).`,
         );
+      } else {
+        failure = new NoEnginesLeftError(fallbackList.map(x => x.engine));
       }
-      throw new NoEnginesLeftError(fallbackList.map(x => x.engine));
+      if (meta.stealthFallback?.phase === "basic" && worthStealthRetry) {
+        throw new BasicAttemptFailed(failure);
+      }
+      throw failure;
     }
 
     // Set winner engine attributes
@@ -1810,7 +1999,7 @@ export async function scrapeURL(
         const skippedFormatWarnings: Array<string> = [];
         while (true) {
           try {
-            result = await scrapeURLLoop(meta);
+            result = await scrapeURLWithStealthFallback(meta);
             break;
           } catch (error: unknown) {
             if (

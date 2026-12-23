@@ -205,8 +205,16 @@ or remove the invalid entry.
 
 - `proxy: "stealth"` always uses stealth mode. If stealth is not enabled, the
   API returns `SCRAPE_PROXY_SELECTION_ERROR`.
-- `proxy: "auto"` starts with a basic scrape. After an HTTP 401, 403 or 429 it
-  retries once in stealth mode when stealth is enabled.
+- `proxy: "auto"` starts with a basic scrape. When stealth is enabled, it
+  retries once in stealth mode after an HTTP 401, 403, 429 or 5xx, a timeout, a
+  dropped connection, an empty page, or an anti-bot challenge page. If the retry
+  also fails, you get the basic result or error, except after a 401, 403 or 429.
+  - It does not retry DNS failures, refused connections or certificate errors.
+  - Except after a 401, 403 or 429, it does not retry scrapes with `actions`,
+    because that would run them twice.
+  - It does not retry when under about 18 seconds plus `waitFor` remain.
+    To retry after a hang, `timeout` must be at least about 66 seconds. The
+    last 33 seconds are then reserved for the retry.
 
 You are responsible for following each target site's terms of service and
 robots.txt. Stealth mode does not solve CAPTCHAs or bypass logins or paywalls.

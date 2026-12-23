@@ -143,6 +143,10 @@ const BOT_CHECK = `<main><h1 id="verdict">pending</h1></main>
     signals.some(Boolean) ? "verdict-bot" : "verdict-human";
 </script>`;
 
+const CHALLENGE = `<html><head><title>Just a moment...</title></head>
+<body><h1>Checking your browser</h1>
+<script>window._cf_chl_opt = { cType: "managed" };</script></body></html>`;
+
 describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
   "Self-hosted stealth proxy mode",
   () => {
@@ -213,6 +217,38 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
             url.searchParams.has("render")
               ? '<h1 id="g">gate-static</h1><script>document.getElementById("g").textContent="gate-rendered"</script>'
               : "<h1>gate-open</h1>",
+          );
+          return;
+        }
+        if (url.pathname === "/fail") {
+          // Fails the first `times` visits for each id in the given way.
+          const id = url.searchParams.get("id") ?? "";
+          const hits = (gateHits.get(id) ?? 0) + 1;
+          gateHits.set(id, hits);
+          if (hits > Number(url.searchParams.get("times") ?? 1)) {
+            res.end("<h1>recovered</h1>");
+            return;
+          }
+          switch (url.searchParams.get("how")) {
+            case "503":
+              res.statusCode = 503;
+              res.end("<h1>Service unavailable</h1>");
+              return;
+            case "challenge":
+              res.end(CHALLENGE);
+              return;
+            case "reset":
+              req.socket.resetAndDestroy();
+              return;
+            case "hang":
+              return;
+          }
+        }
+        if (url.pathname === "/widget") {
+          const id = url.searchParams.get("id") ?? "";
+          gateHits.set(id, (gateHits.get(id) ?? 0) + 1);
+          res.end(
+            '<title>Contact</title><h1>contact-form</h1><div class="g-recaptcha"></div><div class="cf-turnstile"></div>',
           );
           return;
         }
@@ -323,6 +359,172 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
         expect(doc.markdown).toContain("gate-open");
         expect(doc.metadata.proxyUsed).toBe("stealth");
         expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
+    const failUrl = (id: string, how: string, times = 1) =>
+      `${baseUrl}/fail?id=${id}&how=${how}&times=${times}`;
+
+    for (const how of ["503", "challenge"]) {
+      testIf(STEALTH && LOCAL && NORMAL)(
+        `retries an auto scrape in stealth mode after ${how}`,
+        async () => {
+          const id = crypto.randomUUID();
+          const doc = await scrape({ url: failUrl(id, how) }, identity);
+          expect(doc.markdown).toContain("recovered");
+          expect(doc.metadata.statusCode).toBe(200);
+          expect(doc.metadata.proxyUsed).toBe("stealth");
+          expect(gateHits.get(id)).toBe(2);
+        },
+        scrapeTimeout,
+      );
+
+      testIf(STEALTH && LOCAL && NORMAL)(
+        `returns the basic result when stealth also gets ${how}`,
+        async () => {
+          const id = crypto.randomUUID();
+          const doc = await scrape({ url: failUrl(id, how, 99) }, identity);
+          expect(doc.markdown).toMatch(
+            /Service unavailable|Checking your browser/,
+          );
+          expect(doc.metadata.statusCode).toBe(how === "503" ? 503 : 200);
+          expect(doc.metadata.proxyUsed).toBe("basic");
+          expect(gateHits.get(id)).toBe(2);
+        },
+        scrapeTimeout,
+      );
+
+      testIf(STEALTH && LOCAL && NORMAL)(
+        `keeps proxy basic to one request after ${how}`,
+        async () => {
+          const id = crypto.randomUUID();
+          const doc = await scrape(
+            { url: failUrl(id, how), proxy: "basic" },
+            identity,
+          );
+          expect(doc.metadata.proxyUsed).toBe("basic");
+          expect(gateHits.get(id)).toBe(1);
+        },
+        scrapeTimeout,
+      );
+    }
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "retries in stealth mode after every basic engine is disconnected",
+      async () => {
+        // Chromium may repeat a reset request itself, so allow extra visits.
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: failUrl(id, "reset"), fastMode: true },
+          identity,
+        );
+        expect(doc.markdown).toContain("recovered");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps the unreachable error when stealth is disconnected too",
+      async () => {
+        const id = crypto.randomUUID();
+        const res = await scrapeRaw(
+          { url: failUrl(id, "reset", 99) },
+          identity,
+        );
+        expect(res.statusCode).toBe(502);
+        expect(res.body).toMatchObject({
+          success: false,
+          code: "SCRAPE_SITE_UNREACHABLE",
+        });
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps time for a stealth retry when the site hangs",
+      async () => {
+        // The basic fetch hangs until its share of the timeout ends.
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: failUrl(id, "hang"), fastMode: true, timeout: 68_000 },
+          identity,
+        );
+        expect(doc.markdown).toContain("recovered");
+        expect(doc.metadata.proxyUsed).toBe("stealth");
+        expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "does not retry when too little time is left",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: failUrl(id, "503"), timeout: 12_000 },
+          identity,
+        );
+        expect(doc.metadata.statusCode).toBe(503);
+        expect(gateHits.get(id)).toBe(1);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "does not retry an ordinary page that embeds captcha widgets",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: `${baseUrl}/widget?id=${id}` },
+          identity,
+        );
+        expect(doc.markdown).toContain("contact-form");
+        expect(doc.metadata.proxyUsed).toBe("basic");
+        expect(gateHits.get(id)).toBe(1);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "does not retry with followRedirects false",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: failUrl(id, "503"), followRedirects: false },
+          identity,
+        );
+        expect(doc.metadata.statusCode).toBe(503);
+        expect(gateHits.get(id)).toBe(1);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "does not repeat actions after a 5xx",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          {
+            url: failUrl(id, "503"),
+            actions: [{ type: "wait", milliseconds: 10 }],
+          },
+          identity,
+        );
+        expect(doc.metadata.statusCode).toBe(503);
+        expect(gateHits.get(id)).toBe(1);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(!STEALTH && LOCAL)(
+      "does not retry a 5xx when stealth is not enabled",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape({ url: failUrl(id, "503") }, identity);
+        expect(doc.metadata.statusCode).toBe(503);
+        expect(gateHits.get(id)).toBe(1);
       },
       scrapeTimeout,
     );
