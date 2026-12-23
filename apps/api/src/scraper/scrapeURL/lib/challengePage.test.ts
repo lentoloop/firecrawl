@@ -48,14 +48,16 @@ describe("isChallengePage", () => {
     expect(isChallengePage(html)).toBe(false);
   });
 
-  it.each(["<script ", "<iframe src='/", "<title>  ", "<script>var dd = "])(
-    "stays fast on a large page that repeats %j",
-    fragment => {
-      const started = performance.now();
-      expect(isChallengePage(fragment.repeat(100_000))).toBe(false);
-      expect(performance.now() - started).toBeLessThan(1_000);
-    },
-  );
+  it.each([
+    ["<script ", ""],
+    ["<title>Access to this page has been denied</title><", "a"],
+    [`<script>window.gokuProps=1</script><script src="`, ".awswaf.com/"],
+  ])("stays fast on a large page that starts with %j", (start, fragment) => {
+    const started = performance.now();
+    const page = start + (fragment || start).repeat(1_000_000);
+    expect(isChallengePage(page)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
 
   it("does not match a missing body", () => {
     expect(isChallengePage(undefined)).toBe(false);

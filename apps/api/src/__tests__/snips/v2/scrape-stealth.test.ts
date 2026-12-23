@@ -226,11 +226,17 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
           const hits = (gateHits.get(id) ?? 0) + 1;
           gateHits.set(id, hits);
           if (hits > Number(url.searchParams.get("times") ?? 1)) {
+            if (url.searchParams.get("how") === "503-404") {
+              res.statusCode = 404;
+              res.end("<h1>Not found</h1>");
+              return;
+            }
             res.end("<h1>recovered</h1>");
             return;
           }
           switch (url.searchParams.get("how")) {
             case "503":
+            case "503-404":
               res.statusCode = 503;
               res.end("<h1>Service unavailable</h1>");
               return;
@@ -490,6 +496,59 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
           target.closeAllConnections();
           await target[Symbol.asyncDispose]();
         }
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "starts one stealth attempt when a basic 403 arrives next to it",
+      async () => {
+        // Visit 1 is the basic fetch. Stealth joins after 15s, before the 403.
+        let visits = 0;
+        const target = createServer((req, res) => {
+          if (req.url !== "/") return void res.end();
+          visits += 1;
+          const first = visits === 1;
+          setTimeout(
+            () => {
+              if (first) res.statusCode = 403;
+              res.end(first ? "<h1>denied</h1>" : "<h1>stealth-page</h1>");
+            },
+            first ? 17_000 : 6_000,
+          );
+        });
+        target.listen(0, "127.0.0.1");
+        await once(target, "listening");
+        try {
+          const { port } = target.address() as { port: number };
+          const doc = await scrape(
+            {
+              url: `http://127.0.0.1:${port}/`,
+              fastMode: true,
+              timeout: 60_000,
+            },
+            identity,
+          );
+          expect(doc.markdown).toContain("stealth-page");
+          expect(doc.metadata.proxyUsed).toBe("stealth");
+          expect(doc.warning ?? "").not.toMatch(/useFastMode/);
+          expect(visits).toBe(2);
+        } finally {
+          target.closeAllConnections();
+          await target[Symbol.asyncDispose]();
+        }
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "keeps the basic page when stealth gets a 404",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape({ url: failUrl(id, "503-404") }, identity);
+        expect(doc.metadata.statusCode).toBe(503);
+        expect(doc.metadata.proxyUsed).toBe("basic");
+        expect(gateHits.get(id)).toBe(2);
       },
       scrapeTimeout,
     );

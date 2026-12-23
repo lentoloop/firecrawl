@@ -288,6 +288,9 @@ export type Meta = {
   firePdfCacheKey?: { current?: string };
   abortHandle?: NodeJS.Timeout;
   threatDecisions: Array<unknown>;
+  /** Whether the engine loop has started its stealth attempt. A holder shared
+   * by reference, because engines run on a copy of meta. */
+  stealthRetryStarted?: { current: boolean };
 };
 
 function buildFeatureFlags(
@@ -938,7 +941,8 @@ async function scrapeURLLoopIterInner(
       isLikelyProxyError &&
       meta.options.followRedirects !== false &&
       meta.options.proxy === "auto" &&
-      !meta.featureFlags.has("stealthProxy")
+      !meta.featureFlags.has("stealthProxy") &&
+      !meta.stealthRetryStarted?.current
     ) {
       meta.logger.info(
         "Scrape via " +
@@ -1009,10 +1013,18 @@ class BlockedPageError extends EngineUnsuccessfulError {
 function looksBlocked({ statusCode, html }: EngineScrapeResult): boolean {
   return (
     statusCode >= 500 ||
-    // A basic 401, 403 or 429 is handled earlier, by adding stealthProxy.
+    // Usually handled earlier, by adding the stealthProxy feature. These get
+    // here only while a stealth attempt is already running.
     [401, 403, 429].includes(statusCode) ||
     isChallengePage(html)
   );
+}
+
+function stealthRetryFeatures(meta: Meta): Set<FeatureFlag> {
+  const features = new Set(meta.featureFlags).add("stealthProxy");
+  // Fast mode would rule the browser out.
+  features.delete("useFastMode");
+  return features;
 }
 
 const futileNetworkCauses =
@@ -1071,9 +1083,6 @@ async function scrapeInStealth(
 ): Promise<EngineScrapeResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
-  const featureFlags = new Set(meta.featureFlags).add("stealthProxy");
-  // Fast mode would rule the browser out.
-  featureFlags.delete("useFastMode");
   const abort = meta.abort.child({
     signal: controller.signal,
     tier: "engine",
@@ -1081,7 +1090,7 @@ async function scrapeInStealth(
   });
   try {
     return await scrapeURLLoopIter(
-      { ...meta, featureFlags, abort },
+      { ...meta, featureFlags: stealthRetryFeatures(meta), abort },
       "playwright",
       attempt,
       snipeAbort,
@@ -1164,8 +1173,14 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
     let otherFailure = false;
     // The stealth attempt runs last, next to basic engines that still hang.
     const stealthEngine = canRetryInStealth(meta)
-      ? resolveCandidateEngines(meta, ["playwright"], new Map())[0]
+      ? resolveCandidateEngines(
+          { ...meta, featureFlags: stealthRetryFeatures(meta) },
+          ["playwright"],
+          new Map(),
+        )[0]
       : undefined;
+    const stealthRetryStarted = { current: false };
+    meta.stealthRetryStarted = stealthRetryStarted;
     let stealthRetryPending = stealthEngine !== undefined;
     let stealthTime: number | undefined;
     let blockedPage: EngineScrapeResultWithContext | null = null;
@@ -1193,6 +1208,7 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
               },
             );
             nextEngine = stealthEngine;
+            stealthRetryStarted.current = true;
           }
         }
         if (!nextEngine) {
@@ -1251,7 +1267,8 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
               if (
                 stealthEngine !== undefined &&
                 !isCacheEngine(engine) &&
-                looksBlocked(page.result)
+                (looksBlocked(page.result) ||
+                  (stealthRetry && page.result.statusCode >= 400))
               ) {
                 throw new BlockedPageError(page);
               }
@@ -1518,6 +1535,8 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
         }
       }
     } finally {
+      // An error can leave the loop while other engines still run.
+      if (stealthRetryStarted.current) snipeAbortController.abort();
       if (enginesAttempted.some(isCacheEngine)) {
         setSpanAttributes(span, {
           "engine.cache_hit": result !== null && isCacheEngine(result.engine),
