@@ -1175,7 +1175,11 @@ async function scrapeURLLoop(meta: Meta): Promise<ScrapeUrlResponse> {
     let result: EngineScrapeResultWithContext | null = null;
 
     try {
-      while (remainingEngines.length > 0 || stealthRetryPending) {
+      // Once a blocked page is in hand, only the stealth attempt can beat it.
+      while (
+        (remainingEngines.length > 0 && !blockedPage) ||
+        stealthRetryPending
+      ) {
         let nextEngine = blockedPage ? undefined : remainingEngines.shift();
         const stealthRetry = nextEngine === undefined;
         if (stealthRetry) {
