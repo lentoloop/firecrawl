@@ -68,6 +68,12 @@ const scrapeJobKickoffSitemapShapeSchema = z.looseObject({
 });
 
 const scrapeJobDataShapeSchema = z.discriminatedUnion("mode", [
+  z.looseObject({
+    ...scrapeJobCommonShape,
+    mode: z.literal("agent"),
+    deadline: z.number().optional(),
+    request: z.looseObject({ prompt: z.string() }),
+  }),
   scrapeJobSingleUrlsShapeSchema,
   scrapeJobKickoffShapeSchema,
   scrapeJobKickoffSitemapShapeSchema,
@@ -76,6 +82,14 @@ const scrapeJobDataShapeSchema = z.discriminatedUnion("mode", [
 const scrapeJobDataTargetSchema = z.custom<ScrapeJobData>(
   value => typeof value === "object" && value !== null,
 );
+
+const storedNetworkResponseSchema = z.object({
+  url: z.string(),
+  status: z.number(),
+  contentType: z.string().optional(),
+  body: z.string(),
+  encoding: z.enum(["utf8", "base64"]),
+});
 
 const storedDocumentShapeSchema = z.looseObject({
   title: z.string().nullish(),
@@ -91,6 +105,7 @@ const storedDocumentShapeSchema = z.looseObject({
   summary: z.string().nullish(),
   answer: z.string().nullish(),
   warning: z.string().nullish(),
+  network: z.array(storedNetworkResponseSchema).nullish(),
   metadata: z.looseObject({}).nullish(),
 });
 

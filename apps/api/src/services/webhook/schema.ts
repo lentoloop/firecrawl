@@ -33,3 +33,11 @@ export const webhookSchema = createWebhookSchema([
   "page",
   "started",
 ]);
+
+export const monitorWebhookSchema = createWebhookSchema([
+  "monitor.page",
+  "monitor.check.completed",
+]).refine(
+  hook => /^https?:\/\//i.test(hook.url),
+  "Expected an HTTP(S) webhook URL",
+);

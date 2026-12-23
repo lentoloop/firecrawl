@@ -4,6 +4,12 @@ import { ZodError, z } from "zod";
 import { RateLimiterMode } from "../types";
 import expressWs from "express-ws";
 import { searchController } from "../controllers/v2/search";
+import {
+  agentController,
+  agentStatusController,
+  agentCancelController,
+} from "../controllers/v2/agent";
+import { interactController } from "../controllers/v2/interact";
 import { scrapeController } from "../controllers/v2/scrape";
 import {
   parseController,
@@ -21,6 +27,7 @@ import { crawlController } from "../controllers/v2/crawl";
 import { crawlParamsPreviewController } from "../controllers/v2/crawl-params-preview";
 import { crawlParamsPreviewDeprecationMiddleware } from "../lib/crawl-params-preview-deprecation";
 import { crawlStatusController } from "../controllers/v2/crawl-status";
+import { monitorRouter } from "../controllers/v2/monitor";
 import { mapController } from "../controllers/v2/map";
 import { crawlErrorsController } from "../controllers/v2/crawl-errors";
 import { ongoingCrawlsController } from "../controllers/v2/crawl-ongoing";
@@ -32,6 +39,7 @@ import {
   authMiddleware as sharedAuthMiddleware,
   checkCreditsMiddleware,
   restrictedOptionsCountryCheck,
+  countryCheck,
   idempotencyMiddleware,
   requestTimingMiddleware,
   wrap,
@@ -50,6 +58,12 @@ const authMiddleware: typeof sharedAuthMiddleware = (mode, options = {}) =>
 
 export const v2Router = express.Router();
 expressWs(express()).applyTo(v2Router);
+
+v2Router.use(
+  "/monitor",
+  authMiddleware(RateLimiterMode.Account),
+  monitorRouter,
+);
 
 const parseUpload = multer({
   storage: multer.memoryStorage(),
@@ -119,6 +133,28 @@ const parsePayloadMiddleware = (
 };
 // Add timing middleware to all v2 routes
 v2Router.use(requestTimingMiddleware("v2"));
+
+v2Router.post(
+  "/agent",
+  authMiddleware(RateLimiterMode.Extract),
+  restrictedOptionsCountryCheck,
+  resolveRequestContext("agent"),
+  wrap(agentController),
+);
+
+v2Router.get(
+  "/agent/:jobId",
+  authMiddleware(RateLimiterMode.ExtractStatus),
+  validateJobIdParam,
+  wrap(agentStatusController),
+);
+
+v2Router.delete(
+  "/agent/:jobId",
+  authMiddleware(RateLimiterMode.ExtractStatus),
+  validateJobIdParam,
+  wrap(agentCancelController),
+);
 
 v2Router.post(
   "/search",
@@ -210,6 +246,22 @@ v2Router.get(
   validateJobIdParam,
   wrap(scrapeStatusController),
 );
+
+v2Router
+  .route("/scrape/:jobId/interact")
+  .post(
+    authMiddleware(RateLimiterMode.Scrape),
+    countryCheck,
+    resolveRequestContext("scrape-interact"),
+    validateJobIdParam,
+    wrap(interactController),
+  )
+  .delete(
+    authMiddleware(RateLimiterMode.Scrape),
+    resolveRequestContext("scrape-interact"),
+    validateJobIdParam,
+    wrap(interactController),
+  );
 
 v2Router.post(
   "/batch/scrape",

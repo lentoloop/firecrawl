@@ -12,6 +12,7 @@ import { service } from "../service";
 import { initializeEngineForcing } from "../scraper/WebScraper/utils/engine-forcing";
 import type { NuQJob } from "./worker/nuq";
 import { crawlFinishedQueue, scrapeQueue } from "./worker/nuq";
+import { runMonitorWorker } from "./monitor/worker";
 import { finishCrawlSuper } from "./worker/crawl-logic";
 import { getCrawl } from "../lib/crawl-redis";
 import { recordCrawlStateMissing } from "../lib/crawl-state-metrics";
@@ -255,7 +256,10 @@ export async function start() {
 
   initializeEngineForcing();
 
-  await crawlFinishWorker();
+  await Promise.all([
+    crawlFinishWorker(),
+    runMonitorWorker(() => isShuttingDown),
+  ]);
 
   _logger.info("All jobs finished. Shutting down...");
   await runProcessStop("queue-worker");

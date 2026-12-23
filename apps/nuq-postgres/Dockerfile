@@ -19,3 +19,4 @@ RUN set -eux; \
 
 # Copy nuq.sql so it is executed as part of the initdb sequence
 COPY nuq.sql /docker-entrypoint-initdb.d/010-nuq.sql
+COPY monitor.sql /docker-entrypoint-initdb.d/020-monitor.sql

@@ -5,7 +5,10 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOllama } from "ollama-ai-provider-v2";
 import { wrapLanguageModel } from "ai";
 import { withUsageTelemetry } from "./ai-usage-telemetry";
-import { UsOnlyUnavailableError } from "../scraper/scrapeURL/error";
+import {
+  LlmNotConfiguredError,
+  UsOnlyUnavailableError,
+} from "../scraper/scrapeURL/error";
 import { contextUsOnly } from "./request-context";
 import { service } from "../service";
 import { checkVendor } from "./vendors";
@@ -31,7 +34,9 @@ function once<T>(create: () => T): () => T {
 
 const getOpenAIClient = once(() =>
   createOpenAI({
-    apiKey: config.OPENAI_API_KEY,
+    // A custom server can be keyless. The SDK rejects an omitted key before
+    // contacting it, even though our provider is enabled by a base URL alone.
+    apiKey: config.OPENAI_API_KEY ?? (config.OPENAI_BASE_URL ? "" : undefined),
     baseURL: config.OPENAI_BASE_URL,
   }),
 );
@@ -122,7 +127,14 @@ export function getModel(
     provider ?? (config.OLLAMA_BASE_URL?.trim() ? "ollama" : "openai");
   const registered = service.llmProviders.get(providerName);
   if (!registered) {
-    throw new Error(`LLM provider "${providerName}" is not registered`);
+    throw new LlmNotConfiguredError(
+      `LLM provider "${providerName}" is not registered`,
+    );
+  }
+  if (!registered.enabled()) {
+    throw new LlmNotConfiguredError(
+      `LLM provider "${providerName}" is not configured.`,
+    );
   }
   return withUsageTelemetry(
     registered.model(modelName, {

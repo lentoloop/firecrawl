@@ -70,6 +70,8 @@ describe("Stealth proxy routing without fire-engine (buildFallbackList)", () => 
     FIRE_EXCHANGE_URL: undefined,
     INDEX_DATABASE_URL: undefined,
     PLAYWRIGHT_MICROSERVICE_URL: "http://test-playwright",
+    // Opting in to Playwright stealth makes it the only stealth-capable engine.
+    PLAYWRIGHT_STEALTH: undefined,
   } satisfies Record<string, string | undefined>;
   const original: Record<string, string | undefined> = {};
 

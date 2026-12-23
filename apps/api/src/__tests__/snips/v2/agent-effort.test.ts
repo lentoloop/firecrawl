@@ -46,8 +46,7 @@ const statusOf = (jobId: string) =>
     .get(`/v2/agent/${jobId}`)
     .set("Authorization", `Bearer ${identity.apiKey}`);
 
-// The /v2/agent route is not mounted in self-hosted mode, so skip these
-// parameter validation checks when running against a self-hosted server.
+// The self-hosted validation cases live in agent-self-hosted.test.ts.
 describeIf(TEST_PRODUCTION)("Agent effort parameter validation", () => {
   it(
     "rejects an unknown model name",

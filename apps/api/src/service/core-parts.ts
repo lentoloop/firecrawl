@@ -15,6 +15,7 @@
 import type { Meta } from "../scraper/scrapeURL";
 import {
   coreEngineFeatures,
+  coreEngineFeaturesFor,
   coreEngineSpecs,
 } from "../scraper/scrapeURL/engines/metadata";
 import type { CoreEngineSpec } from "../scraper/scrapeURL/engines/metadata";
@@ -183,7 +184,7 @@ export function coreParts(): CoreParts {
     const engine: MutableEngine = {
       name: spec.name,
       quality: spec.quality,
-      features: spec.features,
+      features: coreEngineFeaturesFor(spec),
       enabled: () => loadCoreEngine(spec.name).enabled(),
       scrape,
       maxReasonableTime: meta => {

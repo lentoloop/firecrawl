@@ -33,6 +33,64 @@ const USER_AGENTS = [
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 ];
 
+const DDG_MIN_OPEN_DATE = "1970-01-01";
+
+export type DdgDateFilter =
+  | { kind: "none" }
+  | { kind: "range"; value: string }
+  | { kind: "empty" };
+
+function parseDdgCdrDate(raw: string): string | undefined {
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(raw);
+  if (!match) {
+    return undefined;
+  }
+  const [month, day, year] = match.slice(1).map(Number);
+  if (year < 1000) {
+    return undefined;
+  }
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== day) {
+    return undefined;
+  }
+  return parsed.toISOString().slice(0, 10);
+}
+
+export function formatDdgDateFilter(
+  tbs: string | undefined,
+  now: Date = new Date(),
+): DdgDateFilter {
+  if (!tbs) {
+    return { kind: "none" };
+  }
+  if (["d", "w", "m", "y"].includes(tbs) || tbs.includes("..")) {
+    return { kind: "range", value: tbs };
+  }
+  const parts = tbs.split(",");
+  if (!parts.includes("cdr:1")) {
+    return { kind: "none" };
+  }
+  const field = (name: string): string | undefined =>
+    parts.find(part => part.startsWith(`${name}:`))?.slice(name.length + 1);
+  const rawMin = field("cd_min");
+  const rawMax = field("cd_max");
+  const hasMin = rawMin !== undefined && rawMin.length > 0;
+  const hasMax = rawMax !== undefined && rawMax.length > 0;
+  if (!hasMin && !hasMax) {
+    return { kind: "none" };
+  }
+  const parsedMin = hasMin ? parseDdgCdrDate(rawMin) : undefined;
+  const parsedMax = hasMax ? parseDdgCdrDate(rawMax) : undefined;
+  if ((hasMin && !parsedMin) || (hasMax && !parsedMax)) {
+    return { kind: "none" };
+  }
+  const from = parsedMin ?? DDG_MIN_OPEN_DATE;
+  const to = parsedMax ?? now.toISOString().slice(0, 10);
+  return from <= to
+    ? { kind: "range", value: `${from}..${to}` }
+    : { kind: "empty" };
+}
+
 interface SearchOptions {
   tbs?: string;
   lang?: string;
@@ -40,6 +98,7 @@ interface SearchOptions {
   location?: string;
   proxy?: string;
   timeout?: number;
+  signal?: AbortSignal;
 }
 
 function cleanUrl(href: string): string {
@@ -140,8 +199,12 @@ export async function ddgSearch(
       params.set("kl", `${country.toLowerCase()}-${lang.toLowerCase()}`);
     }
 
-    if (tbs && (["d", "w", "m", "y"].includes(tbs) || tbs.includes(".."))) {
-      params.set("df", tbs);
+    const ddgDf = formatDdgDateFilter(tbs);
+    if (ddgDf.kind === "empty") {
+      return {};
+    }
+    if (ddgDf.kind === "range") {
+      params.set("df", ddgDf.value);
     }
 
     const results: Array<WebSearchResult> = [];
@@ -152,7 +215,11 @@ export async function ddgSearch(
 
     let antiBotRetries = 0;
     while (results.length < num_results && nextPageData) {
+      options.signal?.throwIfAborted();
       const abortController = new AbortController();
+      const signal = options.signal
+        ? AbortSignal.any([options.signal, abortController.signal])
+        : abortController.signal;
       const timeoutHandle = setTimeout(() => {
         if (abortController) {
           abortController.abort();
@@ -176,7 +243,7 @@ export async function ddgSearch(
                 "Accept-Encoding": "gzip, deflate, br",
                 "Upgrade-Insecure-Requests": "1",
               },
-              signal: abortController.signal,
+              signal,
             },
           );
         } else {
@@ -193,7 +260,7 @@ export async function ddgSearch(
               "Accept-Encoding": "gzip, deflate, br",
               "Upgrade-Insecure-Requests": "1",
             },
-            signal: abortController.signal,
+            signal,
           });
         }
 
@@ -255,6 +322,7 @@ export async function ddgSearch(
 
     return { web: results.slice(0, num_results) };
   } catch (error: unknown) {
+    options.signal?.throwIfAborted();
     if (error instanceof DDGAntiBotError) {
       if (config.TEST_SUITE_SELF_HOSTED) {
         logger.warn(
