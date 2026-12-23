@@ -242,6 +242,9 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
               return;
             case "hang":
               return;
+            case "slow":
+              setTimeout(() => res.end("<h1>slow-basic</h1>"), 20_000);
+              return;
           }
         }
         if (url.pathname === "/widget") {
@@ -443,9 +446,8 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
     );
 
     testIf(STEALTH && LOCAL && NORMAL)(
-      "keeps time for a stealth retry when the site hangs",
+      "tries stealth mode next to a basic engine that hangs",
       async () => {
-        // The basic fetch hangs until its share of the timeout ends.
         const id = crypto.randomUUID();
         const doc = await scrape(
           { url: failUrl(id, "hang"), fastMode: true, timeout: 68_000 },
@@ -454,6 +456,65 @@ describeIf(TEST_SELF_HOST && HAS_PLAYWRIGHT && !HAS_FIRE_ENGINE)(
         expect(doc.markdown).toContain("recovered");
         expect(doc.metadata.proxyUsed).toBe("stealth");
         expect(gateHits.get(id)).toBe(2);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "still accepts a slow basic page",
+      async () => {
+        // The stealth attempt starts first but hangs.
+        const id = crypto.randomUUID();
+        const target = createServer((req, res) => {
+          const hits = (gateHits.get(id) ?? 0) + 1;
+          if (req.url === "/") gateHits.set(id, hits);
+          if (hits === 1) {
+            setTimeout(() => res.end("<h1>slow-basic</h1>"), 20_000);
+          }
+        });
+        target.listen(0, "127.0.0.1");
+        await once(target, "listening");
+        try {
+          const { port } = target.address() as { port: number };
+          const doc = await scrape(
+            {
+              url: `http://127.0.0.1:${port}/`,
+              fastMode: true,
+              timeout: 60_000,
+            },
+            identity,
+          );
+          expect(doc.markdown).toContain("slow-basic");
+          expect(doc.metadata.proxyUsed).toBe("basic");
+        } finally {
+          target.closeAllConnections();
+          await target[Symbol.asyncDispose]();
+        }
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && NORMAL)(
+      "waits for a slow basic page when there is no time for stealth",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape(
+          { url: failUrl(id, "slow"), fastMode: true, timeout: 27_000 },
+          identity,
+        );
+        expect(doc.markdown).toContain("slow-basic");
+        expect(gateHits.get(id)).toBe(1);
+      },
+      scrapeTimeout,
+    );
+
+    testIf(STEALTH && LOCAL && SERVICE_OFF)(
+      "keeps the basic page when only the API enables stealth",
+      async () => {
+        const id = crypto.randomUUID();
+        const doc = await scrape({ url: failUrl(id, "503", 99) }, identity);
+        expect(doc.metadata.statusCode).toBe(503);
+        expect(doc.metadata.proxyUsed).toBe("basic");
       },
       scrapeTimeout,
     );

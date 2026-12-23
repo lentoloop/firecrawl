@@ -48,6 +48,15 @@ describe("isChallengePage", () => {
     expect(isChallengePage(html)).toBe(false);
   });
 
+  it.each(["<script ", "<iframe src='/", "<title>  ", "<script>var dd = "])(
+    "stays fast on a large page that repeats %j",
+    fragment => {
+      const started = performance.now();
+      expect(isChallengePage(fragment.repeat(100_000))).toBe(false);
+      expect(performance.now() - started).toBeLessThan(1_000);
+    },
+  );
+
   it("does not match a missing body", () => {
     expect(isChallengePage(undefined)).toBe(false);
   });
